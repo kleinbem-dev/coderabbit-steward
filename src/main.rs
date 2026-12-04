@@ -267,7 +267,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 let tz = TimeZone::get("Europe/Dublin").unwrap_or(TimeZone::UTC);
                 let next = snap
                     .next_free_at
-                    .map(|t| t.to_zoned(tz).strftime("%Y-%m-%d %H:%M %Z").to_string())
+                    .map(|t| t.to_zoned_datetime(tz).strftime("%Y-%m-%d %H:%M %Z").to_string())
                     .unwrap_or_else(|| "unknown".to_string());
                 println!(
                     "rate-limited (next free: {next}, confidence: {})",
