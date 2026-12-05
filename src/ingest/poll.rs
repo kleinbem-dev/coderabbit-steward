@@ -111,8 +111,9 @@ impl GitHubPoller {
             return Ok(pem.clone());
         }
         if let Some(path) = &self.config.github_private_key_path {
-            return std::fs::read_to_string(path)
-                .with_context(|| format!("failed to read app private key from {}", path.display()));
+            return std::fs::read_to_string(path).with_context(|| {
+                format!("failed to read app private key from {}", path.display())
+            });
         }
         anyhow::bail!("no GitHub App private key configured")
     }
@@ -255,11 +256,8 @@ impl GitHubPoller {
                     listing_complete = false;
                     break;
                 }
-                next_url = parse_next_link(
-                    resp.headers()
-                        .get("link")
-                        .and_then(|v| v.to_str().ok()),
-                );
+                next_url =
+                    parse_next_link(resp.headers().get("link").and_then(|v| v.to_str().ok()));
                 let repos: Vec<GhRepo> = match resp.json().await {
                     Ok(r) => r,
                     Err(err) => {
@@ -338,7 +336,10 @@ impl GitHubPoller {
             }
 
             let tracked = self.db.list_repos().await?;
-            for repo in tracked.into_iter().filter(|r| r.owner.eq_ignore_ascii_case(&owner)) {
+            for repo in tracked
+                .into_iter()
+                .filter(|r| r.owner.eq_ignore_ascii_case(&owner))
+            {
                 let full = format!("{}/{}", repo.owner, repo.name);
                 if let Err(err) = self.poll_repo(&full, &token).await {
                     warn!(repo = full, error = %err, "poll_repo failed");
@@ -362,10 +363,18 @@ impl GitHubPoller {
         let Some(pulls_val) = self.get_with_etag(&pulls_url, token).await? else {
             return Ok(());
         };
+        enum PollLedgerEvent {
+            CheckRun {
+                outcome: CheckRunOutcome,
+                pr: u64,
+                check_run_id: u64,
+                author: String,
+            },
+            BotMessage(BotMessage),
+        }
+
         let pulls: Vec<GhPull> = serde_json::from_value(pulls_val)?;
-        let mut ledger = self.db.load_budget_ledger(repo).await?;
-        let now = Timestamp::now();
-        let mut changed = false;
+        let mut events: Vec<PollLedgerEvent> = Vec::new();
 
         for pr in pulls {
             let author = pr
@@ -400,14 +409,12 @@ impl GitHubPoller {
                             )
                             .await?;
                         if inserted {
-                            ledger.apply_check_run(
-                                &outcome,
-                                Some(pr.number),
-                                Some(id as u64),
-                                author,
-                                "observed_pr",
-                            );
-                            changed = true;
+                            events.push(PollLedgerEvent::CheckRun {
+                                outcome,
+                                pr: pr.number,
+                                check_run_id: id as u64,
+                                author: author.to_string(),
+                            });
                         }
                     }
                 }
@@ -440,10 +447,14 @@ impl GitHubPoller {
                             .await?;
                         if inserted {
                             if matches!(msg, BotMessage::Unrecognised { .. }) {
-                                warn!(repo, pr = pr.number, comment_id = id, "unrecognised CodeRabbit comment");
+                                warn!(
+                                    repo,
+                                    pr = pr.number,
+                                    comment_id = id,
+                                    "unrecognised CodeRabbit comment"
+                                );
                             }
-                            ledger.apply_bot_message(&msg);
-                            changed = true;
+                            events.push(PollLedgerEvent::BotMessage(msg));
                         }
                     }
                 }
@@ -475,17 +486,41 @@ impl GitHubPoller {
                             )
                             .await?;
                         if inserted {
-                            ledger.apply_bot_message(&msg);
-                            changed = true;
+                            events.push(PollLedgerEvent::BotMessage(msg));
                         }
                     }
                 }
             }
         }
 
-        if changed {
+        if !events.is_empty() {
             info!(repo, "updated budget ledger from GitHub observations");
-            self.db.save_budget_ledger(repo, &ledger, now).await?;
+            let now = Timestamp::now();
+            self.db
+                .update_budget_ledger(repo, now, |ledger| {
+                    for ev in &events {
+                        match ev {
+                            PollLedgerEvent::CheckRun {
+                                outcome,
+                                pr,
+                                check_run_id,
+                                author,
+                            } => {
+                                ledger.apply_check_run(
+                                    outcome,
+                                    Some(*pr),
+                                    Some(*check_run_id),
+                                    author,
+                                    "observed_pr",
+                                );
+                            }
+                            PollLedgerEvent::BotMessage(msg) => {
+                                ledger.apply_bot_message(msg);
+                            }
+                        }
+                    }
+                })
+                .await?;
         }
         Ok(())
     }
@@ -571,7 +606,12 @@ impl GitHubPoller {
         Ok(out)
     }
 
-    async fn fetch_commit_with_all_files(&self, repo: &str, sha: &str, token: &str) -> Result<(Timestamp, Vec<Value>)> {
+    async fn fetch_commit_with_all_files(
+        &self,
+        repo: &str,
+        sha: &str,
+        token: &str,
+    ) -> Result<(Timestamp, Vec<Value>)> {
         let mut next = Some(format!(
             "{}/repos/{repo}/commits/{sha}?per_page=100",
             self.config.github_api_base
@@ -714,13 +754,16 @@ impl GitHubPoller {
     }
 
     /// Walk new default-branch commits (capped at 20 per poll tick) and update `file_coverage`.
-    async fn scan_repo_coverage(&self, repo: &str, default_branch: &str, token: &str) -> Result<()> {
+    async fn scan_repo_coverage(
+        &self,
+        repo: &str,
+        default_branch: &str,
+        token: &str,
+    ) -> Result<()> {
         let cursor = self.db.get_scan_cursor(repo).await?;
         let existing = self.db.list_file_coverage(repo).await?;
-        let mut map: HashMap<String, FileCoverageState> = existing
-            .into_iter()
-            .map(|f| (f.path.clone(), f))
-            .collect();
+        let mut map: HashMap<String, FileCoverageState> =
+            existing.into_iter().map(|f| (f.path.clone(), f)).collect();
 
         // First scan: require a complete default-branch tree before advancing any cursor.
         let initial_tree_blobs: Option<HashMap<String, String>> = if cursor.is_none() {
@@ -736,7 +779,11 @@ impl GitHubPoller {
                     reviewed_commit: None,
                     by: None,
                     unreviewed_lines: if excluded { 0 } else { 1 },
-                    unreviewed_since: if excluded { None } else { Some(now_str.clone()) },
+                    unreviewed_since: if excluded {
+                        None
+                    } else {
+                        Some(now_str.clone())
+                    },
                     excluded,
                 });
             }
@@ -762,7 +809,9 @@ impl GitHubPoller {
                         .into_iter()
                         .rev()
                         .filter_map(|c| {
-                            c.get("sha").and_then(Value::as_str).map(ToString::to_string)
+                            c.get("sha")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
                         })
                         .collect();
                     (commits_url, etag, shas)
@@ -784,7 +833,9 @@ impl GitHubPoller {
                             arr.iter()
                                 .take(20)
                                 .filter_map(|c| {
-                                    c.get("sha").and_then(Value::as_str).map(ToString::to_string)
+                                    c.get("sha")
+                                        .and_then(Value::as_str)
+                                        .map(ToString::to_string)
                                 })
                                 .collect()
                         })
@@ -873,7 +924,10 @@ impl GitHubPoller {
                 let deletions = f.get("deletions").and_then(Value::as_u64).unwrap_or(0);
                 changes.push(CommitFileChange {
                     path: path.to_string(),
-                    blob_sha: f.get("sha").and_then(Value::as_str).map(ToString::to_string),
+                    blob_sha: f
+                        .get("sha")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
                     lines_changed: (additions + deletions) as u32,
                     removed,
                 });
@@ -970,9 +1024,7 @@ impl GitHubPoller {
             .commit_coverage_batch(repo, &deleted, &upserts, last_sha.as_deref())
             .await?;
 
-        if completed_all
-            && let Some(etag) = pending_etag
-        {
+        if completed_all && let Some(etag) = pending_etag {
             self.db.set_etag(&etag_url, &etag).await?;
         }
         if let Some(sha) = last_sha {
