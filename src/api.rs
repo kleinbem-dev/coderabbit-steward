@@ -454,6 +454,44 @@ async fn post_review_request(
         return Ok((StatusCode::CREATED, Json(row)));
     }
 
+    if let (Some(pr_number), None) = (req.pr, &req.paths) {
+        if let Some(existing) = state
+            .db
+            .find_active_pr_queue(&req.repo, pr_number)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            return Ok((StatusCode::OK, Json(existing)));
+        }
+        let ledger = state
+            .db
+            .load_budget_ledger(&req.repo)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let snap = ledger.snapshot(Timestamp::now());
+        let not_before = if snap.free {
+            None
+        } else {
+            snap.next_free_at.map(|t| t.to_string())
+        };
+        if let Some(row) = state
+            .db
+            .enqueue_pr_if_absent(&req.repo, pr_number, not_before.as_deref())
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            return Ok((StatusCode::CREATED, Json(row)));
+        }
+        if let Some(existing) = state
+            .db
+            .find_active_pr_queue(&req.repo, pr_number)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            return Ok((StatusCode::OK, Json(existing)));
+        }
+    }
+
     let (kind, paths_json) = if let Some(paths) = req.paths {
         ("proactive", Some(serde_json::to_string(&paths).unwrap_or_default()))
     } else {
