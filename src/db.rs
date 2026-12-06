@@ -681,6 +681,26 @@ impl Db {
         Ok(None)
     }
 
+    /// Return the active (`waiting` or `triggered`) queue row for a PR, if any.
+    pub async fn find_active_pr_queue(
+        &self,
+        repo: &str,
+        pr_number: i64,
+    ) -> Result<Option<QueueRow>> {
+        let row = sqlx::query_as::<_, QueueRow>(
+            "SELECT id, repo, kind, pr_number, paths_json, priority, state, not_before, created_at, updated_at
+             FROM queue
+             WHERE repo = ?1 AND pr_number = ?2 AND state IN ('waiting', 'triggered')
+             ORDER BY id ASC
+             LIMIT 1",
+        )
+        .bind(repo)
+        .bind(pr_number)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
     pub async fn mark_queue_triggered_if_waiting(&self, id: i64) -> Result<bool> {
         let now = now_rfc3339();
         let res = sqlx::query(

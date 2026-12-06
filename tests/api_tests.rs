@@ -77,6 +77,20 @@ async fn health_budget_queue_and_auth() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
 
+    // Repeating the same PR request is idempotent (no duplicate queue row)
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/reviews")
+                .header("Authorization", "Bearer secret-token")
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"repo":"kleinbem/nix-config","pr":42}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
     let resp = router
         .oneshot(
             Request::get("/api/v1/queue")
