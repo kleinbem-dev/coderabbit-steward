@@ -34,6 +34,9 @@ pub struct RepoRow {
     pub has_coderabbit: i64,
     pub file_cap: i64,
     pub proactive_enabled: i64,
+    pub shepherd_enabled: i64,
+    pub is_fork: i64,
+    pub fork_parent: Option<String>,
     pub updated_at: String,
 }
 
@@ -182,7 +185,7 @@ impl Db {
 
     pub async fn list_repos(&self) -> Result<Vec<RepoRow>> {
         let rows = sqlx::query_as::<_, RepoRow>(
-            "SELECT id, owner, name, visibility, stars, default_branch, has_coderabbit, file_cap, proactive_enabled, updated_at
+            "SELECT id, owner, name, visibility, stars, default_branch, has_coderabbit, file_cap, proactive_enabled, shepherd_enabled, is_fork, fork_parent, updated_at
              FROM repos ORDER BY owner, name",
         )
         .fetch_all(&self.pool)
@@ -204,6 +207,52 @@ impl Db {
         Ok(res.rows_affected() > 0)
     }
 
+    pub async fn set_repo_shepherd(&self, owner: &str, name: &str, enabled: bool) -> Result<bool> {
+        let now = now_rfc3339();
+        let res = sqlx::query(
+            "UPDATE repos SET shepherd_enabled = ?1, updated_at = ?2 WHERE owner = ?3 AND name = ?4",
+        )
+        .bind(if enabled { 1i64 } else { 0i64 })
+        .bind(&now)
+        .bind(owner)
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Flag a repo as a fork. The first time, proactive reviews and pr-shepherd
+    /// are switched off (SQLite evaluates CASE against the pre-update row);
+    /// later toggles from the UI are kept.
+    pub async fn set_repo_fork(&self, owner: &str, name: &str, parent: Option<&str>) -> Result<()> {
+        sqlx::query(
+            "UPDATE repos SET
+               proactive_enabled = CASE WHEN is_fork = 0 THEN 0 ELSE proactive_enabled END,
+               shepherd_enabled = CASE WHEN is_fork = 0 THEN 0 ELSE shepherd_enabled END,
+               is_fork = 1,
+               fork_parent = COALESCE(?1, fork_parent)
+             WHERE owner = ?2 AND name = ?3",
+        )
+        .bind(parent)
+        .bind(owner)
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Whether a tracked fork still lacks its upstream name.
+    pub async fn fork_parent_missing(&self, owner: &str, name: &str) -> Result<bool> {
+        let missing: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM repos WHERE owner = ?1 AND name = ?2 AND is_fork = 1 AND fork_parent IS NULL",
+        )
+        .bind(owner)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(missing.is_some())
+    }
+
     pub async fn list_repos_with_waiting_full(&self) -> Result<Vec<String>> {
         let repos: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT repo FROM queue WHERE kind = 'full' AND state = 'waiting'",
@@ -214,7 +263,7 @@ impl Db {
     }
 
     /// Remove a repository and its per-repo tracking state (used when a repo is
-    /// discovered to be a fork, archived, or private).
+    /// discovered to be archived or private).
     pub async fn delete_repo(&self, owner: &str, name: &str) -> Result<bool> {
         let _cov_guard = self.coverage_lock.lock().await;
         let full_name = format!("{owner}/{name}");
