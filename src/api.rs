@@ -225,12 +225,18 @@ async fn post_webhook(
         .get("x-github-event")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("unknown");
+    let delivery_id = headers
+        .get("x-github-delivery")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let outcome = handle_webhook_event(
         &state.db,
         state.ntfy.as_ref(),
         state.revue.as_ref(),
         event,
+        delivery_id,
         &body,
     )
     .await

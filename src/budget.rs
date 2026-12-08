@@ -74,6 +74,7 @@ pub struct BudgetLedger {
     pub spends: Vec<SpendRecord>,
     pub next_free_at: Option<Timestamp>,
     pub fleet_cooldown_until: Option<Timestamp>,
+    pub throttle_observed_at: Option<Timestamp>,
     pub confidence: Confidence,
     pub last_observed_at: Option<Timestamp>,
     pub unrecognised_alert: bool,
@@ -88,6 +89,7 @@ impl Default for BudgetLedger {
             spends: Vec::new(),
             next_free_at: None,
             fleet_cooldown_until: None,
+            throttle_observed_at: None,
             confidence: Confidence::Inferred,
             last_observed_at: None,
             unrecognised_alert: false,
@@ -146,7 +148,10 @@ impl BudgetLedger {
                 });
                 let window_start =
                     *started_at - SignedDuration::from_mins(i64::from(self.refill_minutes));
-                let has_recent_spend = self.spends.iter().any(|s| s.at >= window_start);
+                let has_recent_spend = self
+                    .spends
+                    .iter()
+                    .any(|s| s.at >= window_start && s.at <= *started_at);
                 if !has_recent_spend {
                     let until =
                         *started_at + SignedDuration::from_mins(i64::from(self.refill_minutes));
@@ -177,10 +182,14 @@ impl BudgetLedger {
                 at,
                 minutes_until_free,
             } => {
+                if self.throttle_observed_at.is_some_and(|prev| *at < prev) {
+                    return;
+                }
                 let next_free = *at + SignedDuration::from_mins(i64::from(*minutes_until_free));
                 self.next_free_at = Some(next_free);
+                self.throttle_observed_at = Some(*at);
                 self.confidence = Confidence::Observed;
-                self.last_observed_at = Some(*at);
+                self.last_observed_at = Some(self.last_observed_at.map_or(*at, |p| p.max(*at)));
 
                 let lookback = *at - SignedDuration::from_mins(180);
                 if let Some(latest_spend) = self
@@ -200,10 +209,14 @@ impl BudgetLedger {
                 }
             }
             BotMessage::ProbeAvailableNow { at } => {
+                if self.throttle_observed_at.is_some_and(|prev| *at < prev) {
+                    return;
+                }
                 self.next_free_at = None;
                 self.fleet_cooldown_until = None;
+                self.throttle_observed_at = Some(*at);
                 self.confidence = Confidence::Observed;
-                self.last_observed_at = Some(*at);
+                self.last_observed_at = Some(self.last_observed_at.map_or(*at, |p| p.max(*at)));
             }
             BotMessage::ReviewSummary {
                 at,
@@ -215,8 +228,11 @@ impl BudgetLedger {
                     self.limit = (*l).max(1);
                 }
                 self.confidence = Confidence::Observed;
-                self.last_observed_at = Some(*at);
-                if *remaining_after == Some(0) && self.next_free_at.is_none() {
+                self.last_observed_at = Some(self.last_observed_at.map_or(*at, |p| p.max(*at)));
+                if *remaining_after == Some(0)
+                    && self.next_free_at.is_none_or(|t| t <= *at)
+                    && self.throttle_observed_at.is_none_or(|prev| *at >= prev)
+                {
                     let base = self
                         .spends
                         .iter()
@@ -226,6 +242,7 @@ impl BudgetLedger {
                         .unwrap_or(*at);
                     self.next_free_at =
                         Some(base + SignedDuration::from_mins(i64::from(self.refill_minutes)));
+                    self.throttle_observed_at = Some(*at);
                 }
             }
             BotMessage::SkippedBotAuthor { .. }
@@ -271,12 +288,20 @@ impl BudgetLedger {
         let mut effective_next_free = self.next_free_at.filter(|t| *t > now);
         if effective_next_free.is_none()
             && remaining == 0
-            && let Some(oldest) = active_spends.iter().map(|s| s.at).min()
+            && let Some(t) = active_spends
+                .iter()
+                .map(|s| match s.state {
+                    SpendState::Confirmed => {
+                        s.at + SignedDuration::from_mins(i64::from(self.refill_minutes))
+                    }
+                    SpendState::Provisional => {
+                        s.at + SignedDuration::from_mins(i64::from(self.refill_minutes.min(15)))
+                    }
+                })
+                .min()
+            && t > now
         {
-            let t = oldest + SignedDuration::from_mins(i64::from(self.refill_minutes));
-            if t > now {
-                effective_next_free = Some(t);
-            }
+            effective_next_free = Some(t);
         }
         if effective_next_free.is_some() {
             remaining = 0;

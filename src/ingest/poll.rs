@@ -396,16 +396,16 @@ impl GitHubPoller {
                     };
                     let raw = serde_json::to_string(&cr)?;
                     if let Some(outcome) = parse_check_run(&raw) {
-                        let outcome_label = serde_json::to_string(&outcome).ok();
+                        let outcome_json = serde_json::to_string(&outcome)?;
                         let inserted = self
                             .db
-                            .record_observation(
+                            .record_check_run_observation(
                                 repo,
-                                "check_run",
                                 id,
                                 Some(pr.number as i64),
                                 &raw,
-                                outcome_label.as_deref(),
+                                &outcome_json,
+                                matches!(outcome, CheckRunOutcome::InProgress { .. }),
                             )
                             .await?;
                         if inserted {
@@ -771,11 +771,12 @@ impl GitHubPoller {
                 .fetch_full_tree_blobs(repo, default_branch, token)
                 .await?;
             let now_str = Timestamp::now().to_string();
-            for path in blobs.keys() {
+            for (path, blob) in &blobs {
                 let excluded = is_excluded_path(path);
                 map.entry(path.clone()).or_insert(FileCoverageState {
                     path: path.clone(),
                     reviewed_blob: None,
+                    current_blob: Some(blob.clone()),
                     reviewed_commit: None,
                     by: None,
                     unreviewed_lines: if excluded { 0 } else { 1 },

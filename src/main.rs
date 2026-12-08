@@ -6,7 +6,7 @@ use coderabbit_steward::actuator::revue::RevueClient;
 use coderabbit_steward::api::{AppState, build_router};
 use coderabbit_steward::budget::BudgetSnapshot;
 use coderabbit_steward::config::{Config, Mode, resolve_web_dir};
-use coderabbit_steward::coverage::{CommitVerdict, apply_commit_changes};
+use coderabbit_steward::coverage::apply_proactive_review;
 use coderabbit_steward::db::Db;
 use coderabbit_steward::findings::render_findings_issue_body;
 use coderabbit_steward::ingest::poll::GitHubPoller;
@@ -445,13 +445,10 @@ async fn run_scheduler_tick(
                         .into_iter()
                         .map(|f| (f.path.clone(), f))
                         .collect();
-                    apply_commit_changes(
+                    apply_proactive_review(
                         &mut cov_map,
                         &reviewed_files,
-                        &CommitVerdict::Reviewed {
-                            by: "proactive".to_string(),
-                            commit_sha: run.head_sha.clone(),
-                        },
+                        &run.head_sha,
                     );
                     let upserts: Vec<_> = cov_map.into_values().collect();
                     db.commit_coverage_batch(&full, &[], &upserts, None).await?;

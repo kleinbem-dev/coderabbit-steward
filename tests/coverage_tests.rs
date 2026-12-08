@@ -212,3 +212,66 @@ async fn coverage_api_and_fleet_budget_report_real_percentage() {
             .unwrap();
     assert_eq!(fleet[0]["coverage_pct"], 50.0);
 }
+
+#[test]
+fn proactive_review_preserves_newer_unreviewed_changes() {
+    use coderabbit_steward::coverage::apply_proactive_review;
+
+    let mut map = HashMap::new();
+    let t1: Timestamp = "2026-11-24T10:05:00Z".parse().unwrap();
+
+    // Initially reviewed at blob A, then default branch moved to blob B while proactive PR ran.
+    apply_commit_changes(
+        &mut map,
+        &[CommitFileChange {
+            path: "src/lib.rs".into(),
+            blob_sha: Some("blob_a".into()),
+            lines_changed: 10,
+            removed: false,
+        }],
+        &CommitVerdict::Reviewed {
+            by: "pr".into(),
+            commit_sha: "c1".into(),
+        },
+    );
+    apply_commit_changes(
+        &mut map,
+        &[CommitFileChange {
+            path: "src/lib.rs".into(),
+            blob_sha: Some("blob_b".into()),
+            lines_changed: 25,
+            removed: false,
+        }],
+        &CommitVerdict::Unreviewed { at: t1 },
+    );
+
+    // Proactive review of blob A finishes: must NOT wipe out blob B's unreviewed lines.
+    apply_proactive_review(
+        &mut map,
+        &[CommitFileChange {
+            path: "src/lib.rs".into(),
+            blob_sha: Some("blob_a".into()),
+            lines_changed: 10,
+            removed: false,
+        }],
+        "c1",
+    );
+    let st = map.get("src/lib.rs").unwrap();
+    assert_eq!(st.unreviewed_lines, 25);
+    assert_eq!(st.current_blob.as_deref(), Some("blob_b"));
+
+    // Proactive review of current blob B clears unreviewed lines normally.
+    apply_proactive_review(
+        &mut map,
+        &[CommitFileChange {
+            path: "src/lib.rs".into(),
+            blob_sha: Some("blob_b".into()),
+            lines_changed: 25,
+            removed: false,
+        }],
+        "c2",
+    );
+    let st = map.get("src/lib.rs").unwrap();
+    assert_eq!(st.unreviewed_lines, 0);
+    assert_eq!(st.reviewed_blob.as_deref(), Some("blob_b"));
+}

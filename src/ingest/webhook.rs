@@ -43,6 +43,7 @@ pub async fn handle_webhook_event(
     ntfy: Option<&NtfyClient>,
     revue: Option<&RevueClient>,
     event: &str,
+    delivery_id: Option<&str>,
     payload: &[u8],
 ) -> Result<WebhookOutcome> {
     if event == "ping" {
@@ -64,16 +65,31 @@ pub async fn handle_webhook_event(
         });
     };
 
-    match event {
-        "check_run" => handle_check_run(db, ntfy, repo, &root).await,
-        "issue_comment" => handle_issue_comment(db, ntfy, repo, &root).await,
-        "pull_request_review" => handle_pr_review(db, ntfy, repo, &root).await,
-        "pull_request" => handle_pull_request(db, revue, repo, &root).await,
-        other => Ok(WebhookOutcome {
+    if let Some(id) = delivery_id
+        && !db.begin_webhook_delivery(id, event, repo).await?
+    {
+        return Ok(WebhookOutcome {
+            ignored: true,
+            message: format!("duplicate completed delivery: {id}"),
+        });
+    }
+
+    let outcome = match event {
+        "check_run" => handle_check_run(db, ntfy, repo, &root).await?,
+        "issue_comment" => handle_issue_comment(db, ntfy, repo, &root).await?,
+        "pull_request_review" => handle_pr_review(db, ntfy, repo, &root).await?,
+        "pull_request" => handle_pull_request(db, revue, repo, &root).await?,
+        other => WebhookOutcome {
             ignored: true,
             message: format!("unhandled event: {other}"),
-        }),
+        },
+    };
+
+    if let Some(id) = delivery_id {
+        db.complete_webhook_delivery(id).await?;
     }
+
+    Ok(outcome)
 }
 
 async fn handle_check_run(
@@ -113,13 +129,13 @@ async fn handle_check_run(
         .and_then(Value::as_i64);
 
     let outcome_json = serde_json::to_string(&outcome)?;
-    db.record_observation(
+    db.record_check_run_observation(
         repo,
-        "check_run",
         github_id,
         pr_number,
         &cr_json,
-        Some(&outcome_json),
+        &outcome_json,
+        matches!(outcome, CheckRunOutcome::InProgress { .. }),
     )
     .await?;
 

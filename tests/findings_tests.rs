@@ -78,3 +78,18 @@ async fn finding_upsert_preserves_triage_status_and_renders_issue() {
     assert!(body.contains("Tighten CORS policy."));
     assert!(body.contains("src/api.rs:100"));
 }
+
+#[test]
+fn parses_html_picture_badges_for_severity() {
+    let comment = json!({
+        "user": { "login": "coderabbitai[bot]" },
+        "path": "plugins/agent-ops/SKILL.md",
+        "line": 116,
+        "diff_hunk": "@@ -113,3 +113,4 @@\n+example",
+        "body": "<!-- coderabbit-ai-generated:v1 -->\n\n**<picture><img src=\"https://storage.googleapis.com/coderabbit_public_assets/review-comment-icons-v1/major-16.svg\" width=\"16\" height=\"16\" align=\"absmiddle\" alt=\"\"></picture> Major** · **Security & Privacy** · **Quick win**\n\n**Remove the label first.**\n\nDetails."
+    });
+    let f = parse_review_comment(&comment).expect("should parse HTML badge comment");
+    assert_eq!(f.severity, "major");
+    assert_eq!(f.category, "security");
+    assert_eq!(f.title, "Remove the label first.");
+}
