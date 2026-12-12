@@ -6,6 +6,8 @@ use std::collections::HashMap;
 pub struct FileCoverageState {
     pub path: String,
     pub reviewed_blob: Option<String>,
+    #[serde(default)]
+    pub current_blob: Option<String>,
     pub reviewed_commit: Option<String>,
     pub by: Option<String>,
     pub unreviewed_lines: i64,
@@ -118,6 +120,7 @@ pub fn apply_commit_changes(
                 FileCoverageState {
                     path: ch.path.clone(),
                     reviewed_blob: ch.blob_sha.clone(),
+                    current_blob: ch.blob_sha.clone(),
                     reviewed_commit: None,
                     by: None,
                     unreviewed_lines: 0,
@@ -135,6 +138,7 @@ pub fn apply_commit_changes(
                     FileCoverageState {
                         path: ch.path.clone(),
                         reviewed_blob: ch.blob_sha.clone(),
+                        current_blob: ch.blob_sha.clone(),
                         reviewed_commit: Some(commit_sha.clone()),
                         by: Some(by.clone()),
                         unreviewed_lines: 0,
@@ -149,6 +153,7 @@ pub fn apply_commit_changes(
                     .or_insert_with(|| FileCoverageState {
                         path: ch.path.clone(),
                         reviewed_blob: None,
+                        current_blob: None,
                         reviewed_commit: None,
                         by: None,
                         unreviewed_lines: 0,
@@ -156,12 +161,49 @@ pub fn apply_commit_changes(
                         excluded: false,
                     });
                 entry.excluded = false;
+                if ch.blob_sha.is_some() {
+                    entry.current_blob = ch.blob_sha.clone();
+                }
                 entry.unreviewed_lines += i64::from(ch.lines_changed.max(1));
                 if entry.unreviewed_since.is_none() {
                     entry.unreviewed_since = Some(at.to_string());
                 }
             }
         }
+    }
+}
+
+/// Apply an out-of-band proactive review snapshot without clearing newer unreviewed changes
+/// if the default branch moved on from the reviewed blob.
+pub fn apply_proactive_review(
+    map: &mut HashMap<String, FileCoverageState>,
+    reviewed_files: &[CommitFileChange],
+    commit_sha: &str,
+) {
+    for ch in reviewed_files {
+        if ch.removed || is_excluded_path(&ch.path) {
+            continue;
+        }
+        if let Some(existing) = map.get(&ch.path)
+            && existing.unreviewed_lines > 0
+            && existing.current_blob.is_some()
+            && existing.current_blob != ch.blob_sha
+        {
+            continue;
+        }
+        map.insert(
+            ch.path.clone(),
+            FileCoverageState {
+                path: ch.path.clone(),
+                reviewed_blob: ch.blob_sha.clone(),
+                current_blob: ch.blob_sha.clone(),
+                reviewed_commit: Some(commit_sha.to_string()),
+                by: Some("proactive".to_string()),
+                unreviewed_lines: 0,
+                unreviewed_since: None,
+                excluded: false,
+            },
+        );
     }
 }
 

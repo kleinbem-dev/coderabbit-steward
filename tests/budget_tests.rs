@@ -127,3 +127,95 @@ fn observed_confidence_becomes_inferred_after_60_minutes() {
         Confidence::Inferred
     );
 }
+
+#[test]
+fn rate_limited_run_ignores_later_provisional_spends() {
+    let mut ledger = BudgetLedger::default();
+    let t0 = ts("2026-11-22T10:00:00Z");
+    let t_later = t0 + SignedDuration::from_mins(5);
+
+    ledger.apply_check_run(
+        &CheckRunOutcome::InProgress {
+            started_at: t_later,
+        },
+        Some(2),
+        Some(200),
+        "kleinbem",
+        "pr-webhook",
+    );
+    ledger.apply_check_run(
+        &CheckRunOutcome::RateLimited {
+            started_at: t0,
+            completed_at: Some(t0 + SignedDuration::from_secs(5)),
+        },
+        Some(1),
+        Some(100),
+        "kleinbem",
+        "pr-webhook",
+    );
+
+    assert!(ledger.fleet_cooldown_until.is_some());
+    assert!(!ledger.snapshot(t0 + SignedDuration::from_mins(25)).free);
+}
+
+#[test]
+fn stale_probe_available_cannot_clear_newer_rate_limit() {
+    let mut ledger = BudgetLedger::default();
+    let t_old = ts("2026-11-22T10:00:00Z");
+    let t_new = ts("2026-11-22T10:05:00Z");
+
+    ledger.apply_bot_message(&BotMessage::RateLimited {
+        at: t_new,
+        minutes_until_free: 30,
+    });
+    assert!(!ledger.snapshot(t_new + SignedDuration::from_mins(1)).free);
+
+    // Out-of-order older probe must not clear the newer rate limit.
+    ledger.apply_bot_message(&BotMessage::ProbeAvailableNow { at: t_old });
+    assert!(!ledger.snapshot(t_new + SignedDuration::from_mins(1)).free);
+
+    // A genuinely newer probe clears it.
+    ledger.apply_bot_message(&BotMessage::ProbeAvailableNow {
+        at: t_new + SignedDuration::from_mins(2),
+    });
+    assert!(ledger.snapshot(t_new + SignedDuration::from_mins(3)).free);
+}
+
+#[test]
+fn expired_deadline_is_replaced_by_zero_remaining_footer() {
+    let mut ledger = BudgetLedger::default();
+    let t0 = ts("2026-11-22T10:00:00Z");
+    let t1 = ts("2026-11-22T10:01:00Z");
+
+    ledger.next_free_at = Some(t0);
+    ledger.apply_bot_message(&BotMessage::ReviewSummary {
+        at: t1,
+        limit: Some(1),
+        remaining_after: Some(0),
+        actionable_comments: Some(0),
+        files_processed: Some(1),
+        no_actionable: true,
+    });
+
+    let snap = ledger.snapshot(t1);
+    assert!(!snap.free);
+    assert!(snap.next_free_at.is_some_and(|t| t > t1));
+}
+
+#[test]
+fn provisional_spend_estimates_15_minute_next_free() {
+    let mut ledger = BudgetLedger::default();
+    let t0 = ts("2026-11-22T10:00:00Z");
+
+    ledger.apply_check_run(
+        &CheckRunOutcome::InProgress { started_at: t0 },
+        Some(1),
+        Some(101),
+        "kleinbem",
+        "pr-webhook",
+    );
+
+    let snap = ledger.snapshot(t0 + SignedDuration::from_mins(1));
+    assert!(!snap.free);
+    assert_eq!(snap.next_free_at, Some(t0 + SignedDuration::from_mins(15)));
+}

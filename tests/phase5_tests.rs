@@ -13,6 +13,7 @@ fn split_full_repo_batches_chunks_by_area_and_clears_reviewed_blobs() {
         FileCoverageState {
             path: "src/a.rs".into(),
             reviewed_blob: Some("old1".into()),
+            current_blob: None,
             reviewed_commit: Some("c1".into()),
             by: Some("pr".into()),
             unreviewed_lines: 0,
@@ -22,6 +23,7 @@ fn split_full_repo_batches_chunks_by_area_and_clears_reviewed_blobs() {
         FileCoverageState {
             path: "src/b.rs".into(),
             reviewed_blob: Some("old2".into()),
+            current_blob: None,
             reviewed_commit: Some("c1".into()),
             by: Some("pr".into()),
             unreviewed_lines: 0,
@@ -31,6 +33,7 @@ fn split_full_repo_batches_chunks_by_area_and_clears_reviewed_blobs() {
         FileCoverageState {
             path: "src/c.rs".into(),
             reviewed_blob: Some("old3".into()),
+            current_blob: None,
             reviewed_commit: Some("c1".into()),
             by: Some("pr".into()),
             unreviewed_lines: 0,
@@ -40,6 +43,7 @@ fn split_full_repo_batches_chunks_by_area_and_clears_reviewed_blobs() {
         FileCoverageState {
             path: "flake.lock".into(),
             reviewed_blob: None,
+            current_blob: None,
             reviewed_commit: None,
             by: None,
             unreviewed_lines: 0,
@@ -75,6 +79,7 @@ async fn full_review_enqueues_batches_and_revue_endpoint_updates_coverage() {
             &FileCoverageState {
                 path: path.into(),
                 reviewed_blob: None,
+                current_blob: None,
                 reviewed_commit: None,
                 by: None,
                 unreviewed_lines: 20,

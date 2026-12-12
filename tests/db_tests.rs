@@ -192,6 +192,7 @@ async fn stale_revue_coverage_without_blob_preserves_unreviewed_lines() {
         &FileCoverageState {
             path: "src/lib.rs".to_string(),
             reviewed_blob: Some("blob_new".to_string()),
+            current_blob: None,
             reviewed_commit: Some("commit_new".to_string()),
             by: Some("coderabbit".to_string()),
             unreviewed_lines: 15,
@@ -268,4 +269,77 @@ async fn concurrent_finding_status_updates_never_record_stale_from_status() {
         .await
         .unwrap();
     assert_eq!(final_status, expected_from);
+}
+
+#[tokio::test]
+async fn provisional_spend_does_not_persist_explicit_throttle_deadline() {
+    use coderabbit_steward::parse::check_run::CheckRunOutcome;
+
+    let (_dir, db) = test_db().await;
+    let repo = "kleinbem/prov";
+    let t0 = ts("2026-11-22T10:00:00Z");
+
+    db.update_budget_ledger(repo, t0, |ledger| {
+        ledger.apply_check_run(
+            &CheckRunOutcome::InProgress { started_at: t0 },
+            Some(1),
+            Some(42),
+            "kleinbem",
+            "pr-webhook",
+        );
+    })
+    .await
+    .unwrap();
+
+    // After 16 minutes the provisional spend expires and must NOT be blocked by a persisted estimate.
+    let reloaded = db.load_budget_ledger(repo).await.unwrap();
+    assert!(reloaded.next_free_at.is_none());
+    assert!(reloaded.snapshot(t0 + SignedDuration::from_mins(16)).free);
+}
+
+#[tokio::test]
+async fn check_run_observation_transitions_once_from_in_progress_to_completed() {
+    let (_dir, db) = test_db().await;
+    let repo = "kleinbem/obs";
+
+    let first = db
+        .record_check_run_observation(
+            repo,
+            555,
+            Some(10),
+            "{}",
+            r#"{"in_progress":{"started_at":"2026-11-22T10:00:00Z"}}"#,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(first);
+
+    // Poller sees completed outcome: must transition and return true once.
+    let second = db
+        .record_check_run_observation(
+            repo,
+            555,
+            Some(10),
+            "{}",
+            r#"{"reviewed":{"started_at":"2026-11-22T10:00:00Z","completed_at":"2026-11-22T10:02:00Z"}}"#,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(second);
+
+    // Subsequent poll of the same completed check_run must return false.
+    let third = db
+        .record_check_run_observation(
+            repo,
+            555,
+            Some(10),
+            "{}",
+            r#"{"reviewed":{"started_at":"2026-11-22T10:00:00Z","completed_at":"2026-11-22T10:02:00Z"}}"#,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!third);
 }
