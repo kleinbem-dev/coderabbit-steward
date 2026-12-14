@@ -77,7 +77,10 @@ pub fn is_excluded_path(path: &str) -> bool {
         ".git/",
         ".jj/",
     ];
-    if excluded_prefixes.iter().any(|p| lower.starts_with(p) || lower.contains(&format!("/{p}"))) {
+    if excluded_prefixes
+        .iter()
+        .any(|p| lower.starts_with(p) || lower.contains(&format!("/{p}")))
+    {
         return true;
     }
     let excluded_exts = [
@@ -148,6 +151,15 @@ pub fn apply_commit_changes(
                 );
             }
             CommitVerdict::Unreviewed { at } => {
+                if let Some(existing) = map.get_mut(&ch.path)
+                    && !existing.excluded
+                    && existing.unreviewed_lines == 0
+                    && ch.blob_sha.is_some()
+                    && existing.reviewed_blob == ch.blob_sha
+                {
+                    existing.current_blob = ch.blob_sha.clone();
+                    continue;
+                }
                 let entry = map
                     .entry(ch.path.clone())
                     .or_insert_with(|| FileCoverageState {
@@ -173,20 +185,41 @@ pub fn apply_commit_changes(
     }
 }
 
-/// Apply an out-of-band proactive review snapshot without clearing newer unreviewed changes
-/// if the default branch moved on from the reviewed blob.
+/// Apply an out-of-band proactive review snapshot against the live default-branch blobs
+/// without clearing newer unreviewed changes.
 pub fn apply_proactive_review(
     map: &mut HashMap<String, FileCoverageState>,
     reviewed_files: &[CommitFileChange],
     commit_sha: &str,
+    live_blobs: Option<&HashMap<String, String>>,
 ) {
+    if let Some(blobs) = live_blobs {
+        for (path, entry) in map.iter_mut() {
+            if entry.current_blob.is_none()
+                && let Some(live_blob) = blobs.get(path)
+            {
+                entry.current_blob = Some(live_blob.clone());
+            }
+        }
+    }
+
     for ch in reviewed_files {
         if ch.removed || is_excluded_path(&ch.path) {
             continue;
         }
-        if let Some(existing) = map.get(&ch.path)
+        if let Some(blobs) = live_blobs {
+            let Some(live_blob) = blobs.get(&ch.path) else {
+                map.remove(&ch.path);
+                continue;
+            };
+            if ch.blob_sha.as_deref() != Some(live_blob.as_str()) {
+                if let Some(existing) = map.get_mut(&ch.path) {
+                    existing.current_blob = Some(live_blob.clone());
+                }
+                continue;
+            }
+        } else if let Some(existing) = map.get(&ch.path)
             && existing.unreviewed_lines > 0
-            && existing.current_blob.is_some()
             && existing.current_blob != ch.blob_sha
         {
             continue;

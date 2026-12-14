@@ -31,7 +31,10 @@ fn spend_and_refill_with_fake_clock() {
     let snap_mid = ledger.snapshot(t_mid);
     assert!(!snap_mid.free);
     assert_eq!(snap_mid.remaining, 0);
-    assert_eq!(snap_mid.next_free_at, Some(t0 + SignedDuration::from_mins(60)));
+    assert_eq!(
+        snap_mid.next_free_at,
+        Some(t0 + SignedDuration::from_mins(60))
+    );
 
     let t_refilled = t0 + SignedDuration::from_mins(61);
     let snap_after = ledger.snapshot(t_refilled);
@@ -119,11 +122,15 @@ fn observed_confidence_becomes_inferred_after_60_minutes() {
 
     ledger.apply_bot_message(&BotMessage::ProbeAvailableNow { at: t0 });
     assert_eq!(
-        ledger.snapshot(t0 + SignedDuration::from_mins(10)).confidence,
+        ledger
+            .snapshot(t0 + SignedDuration::from_mins(10))
+            .confidence,
         Confidence::Observed
     );
     assert_eq!(
-        ledger.snapshot(t0 + SignedDuration::from_mins(61)).confidence,
+        ledger
+            .snapshot(t0 + SignedDuration::from_mins(61))
+            .confidence,
         Confidence::Inferred
     );
 }
@@ -218,4 +225,96 @@ fn provisional_spend_estimates_15_minute_next_free() {
     let snap = ledger.snapshot(t0 + SignedDuration::from_mins(1));
     assert!(!snap.free);
     assert_eq!(snap.next_free_at, Some(t0 + SignedDuration::from_mins(15)));
+}
+
+#[test]
+fn check_run_rate_limit_and_zero_footer_advance_ordering_watermark() {
+    let mut ledger = BudgetLedger::default();
+    let t_rl = ts("2026-11-22T10:05:00Z");
+    let t_stale_probe = ts("2026-11-22T10:02:00Z");
+
+    // Rate-limited check run at 10:05 sets fleet_cooldown_until and advances throttle_observed_at.
+    ledger.apply_check_run(
+        &CheckRunOutcome::RateLimited {
+            started_at: t_rl,
+            completed_at: Some(t_rl + SignedDuration::from_secs(5)),
+        },
+        Some(1),
+        Some(100),
+        "kleinbem",
+        "pr-webhook",
+    );
+    // Delayed probe stamped 10:02 must not clear the 10:05 check-run cooldown.
+    ledger.apply_bot_message(&BotMessage::ProbeAvailableNow { at: t_stale_probe });
+    assert!(!ledger.snapshot(t_rl + SignedDuration::from_mins(1)).free);
+
+    // Genuinely newer probe clears it.
+    let t_fresh_probe = ts("2026-11-22T10:06:00Z");
+    ledger.apply_bot_message(&BotMessage::ProbeAvailableNow { at: t_fresh_probe });
+    assert!(ledger.snapshot(t_fresh_probe).free);
+
+    // Rate limit at 10:10 sets 11:10 deadline; zero-remaining footer at 10:25 keeps 11:10
+    // AND advances throttle_observed_at so a delayed probe from 10:15 cannot clear it.
+    let t_rl2 = ts("2026-11-22T10:10:00Z");
+    ledger.apply_bot_message(&BotMessage::RateLimited {
+        at: t_rl2,
+        minutes_until_free: 60,
+    });
+    let t_footer = ts("2026-11-22T10:25:00Z");
+    ledger.apply_bot_message(&BotMessage::ReviewSummary {
+        at: t_footer,
+        limit: Some(1),
+        remaining_after: Some(0),
+        actionable_comments: Some(0),
+        files_processed: Some(1),
+        no_actionable: true,
+    });
+    assert_eq!(
+        ledger.next_free_at,
+        Some(t_rl2 + SignedDuration::from_mins(60))
+    );
+    ledger.apply_bot_message(&BotMessage::ProbeAvailableNow {
+        at: ts("2026-11-22T10:15:00Z"),
+    });
+    assert!(
+        !ledger
+            .snapshot(t_footer + SignedDuration::from_mins(1))
+            .free
+    );
+}
+
+#[test]
+fn zero_remaining_footer_falls_back_to_footer_timestamp_when_prior_spend_expired() {
+    let mut ledger = BudgetLedger::default();
+    let t_spend = ts("2026-11-22T09:00:00Z");
+    let t_expired = ts("2026-11-22T10:00:00Z");
+    let t_footer = ts("2026-11-22T10:01:00Z");
+
+    ledger.apply_check_run(
+        &CheckRunOutcome::Reviewed {
+            started_at: t_spend,
+            completed_at: Some(t_spend + SignedDuration::from_mins(1)),
+        },
+        Some(1),
+        Some(10),
+        "kleinbem",
+        "pr-webhook",
+    );
+    ledger.next_free_at = Some(t_expired);
+
+    ledger.apply_bot_message(&BotMessage::ReviewSummary {
+        at: t_footer,
+        limit: Some(1),
+        remaining_after: Some(0),
+        actionable_comments: Some(0),
+        files_processed: Some(1),
+        no_actionable: true,
+    });
+
+    let snap = ledger.snapshot(t_footer);
+    assert!(!snap.free);
+    assert_eq!(
+        snap.next_free_at,
+        Some(t_footer + SignedDuration::from_mins(60))
+    );
 }

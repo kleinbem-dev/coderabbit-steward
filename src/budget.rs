@@ -140,12 +140,23 @@ impl BudgetLedger {
                     });
                 }
             }
-            CheckRunOutcome::RateLimited { started_at, .. } => {
+            CheckRunOutcome::RateLimited {
+                started_at,
+                completed_at,
+            } => {
                 self.spends.retain(|s| {
                     !(s.state == SpendState::Provisional
                         && ((check_run_id.is_some() && s.check_run_id == check_run_id)
                             || s.at == *started_at))
                 });
+                let observed_at = completed_at.map_or(*started_at, |c| c.max(*started_at));
+                if self
+                    .throttle_observed_at
+                    .is_some_and(|prev| observed_at < prev)
+                {
+                    return;
+                }
+                self.throttle_observed_at = Some(observed_at);
                 let window_start =
                     *started_at - SignedDuration::from_mins(i64::from(self.refill_minutes));
                 let has_recent_spend = self
@@ -230,19 +241,20 @@ impl BudgetLedger {
                 self.confidence = Confidence::Observed;
                 self.last_observed_at = Some(self.last_observed_at.map_or(*at, |p| p.max(*at)));
                 if *remaining_after == Some(0)
-                    && self.next_free_at.is_none_or(|t| t <= *at)
                     && self.throttle_observed_at.is_none_or(|prev| *at >= prev)
                 {
-                    let base = self
-                        .spends
-                        .iter()
-                        .filter(|s| s.state == SpendState::Confirmed)
-                        .map(|s| s.at)
-                        .max()
-                        .unwrap_or(*at);
-                    self.next_free_at =
-                        Some(base + SignedDuration::from_mins(i64::from(self.refill_minutes)));
                     self.throttle_observed_at = Some(*at);
+                    if self.next_free_at.is_none_or(|t| t <= *at) {
+                        let refill = SignedDuration::from_mins(i64::from(self.refill_minutes));
+                        let spend_deadline = self
+                            .spends
+                            .iter()
+                            .filter(|s| s.state == SpendState::Confirmed && s.at <= *at)
+                            .map(|s| s.at + refill)
+                            .max()
+                            .filter(|deadline| *deadline > *at);
+                        self.next_free_at = Some(spend_deadline.unwrap_or(*at + refill));
+                    }
                 }
             }
             BotMessage::SkippedBotAuthor { .. }

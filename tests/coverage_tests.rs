@@ -119,7 +119,11 @@ fn coverage_tracks_reviewed_pushed_skipped_and_removed_files() {
         }],
         &CommitVerdict::Unreviewed { at: now },
     );
-    let summary2 = summarize("kleinbem/demo", &map.values().cloned().collect::<Vec<_>>(), now);
+    let summary2 = summarize(
+        "kleinbem/demo",
+        &map.values().cloned().collect::<Vec<_>>(),
+        now,
+    );
     assert_eq!(summary2.total_files, 2);
     assert_eq!(summary2.reviewed_files, 1);
     assert!((summary2.percentage - 50.0).abs() < 0.1);
@@ -160,11 +164,16 @@ async fn coverage_api_and_fleet_budget_report_real_percentage() {
         &CommitVerdict::Unreviewed { at: now },
     );
     for state in map.values() {
-        db.upsert_file_coverage("kleinbem/demo", state).await.unwrap();
+        db.upsert_file_coverage("kleinbem/demo", state)
+            .await
+            .unwrap();
     }
     db.set_scan_cursor("kleinbem/demo", "c2").await.unwrap();
     assert_eq!(
-        db.get_scan_cursor("kleinbem/demo").await.unwrap().as_deref(),
+        db.get_scan_cursor("kleinbem/demo")
+            .await
+            .unwrap()
+            .as_deref(),
         Some("c2")
     );
 
@@ -190,26 +199,28 @@ async fn coverage_api_and_fleet_budget_report_real_percentage() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value =
-        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap())
-            .unwrap();
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(body["total_files"], 2);
     assert_eq!(body["reviewed_files"], 1);
     assert_eq!(body["percentage"], 50.0);
     assert_eq!(body["unreviewed_files"][0]["path"], "src/b.rs");
 
     let resp = router
-        .oneshot(
-            Request::get("/api/v1/budget")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(Request::get("/api/v1/budget").body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let fleet: Vec<Value> =
-        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap())
-            .unwrap();
+    let fleet: Vec<Value> = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(fleet[0]["coverage_pct"], 50.0);
 }
 
@@ -255,6 +266,7 @@ fn proactive_review_preserves_newer_unreviewed_changes() {
             removed: false,
         }],
         "c1",
+        None,
     );
     let st = map.get("src/lib.rs").unwrap();
     assert_eq!(st.unreviewed_lines, 25);
@@ -270,8 +282,92 @@ fn proactive_review_preserves_newer_unreviewed_changes() {
             removed: false,
         }],
         "c2",
+        None,
     );
     let st = map.get("src/lib.rs").unwrap();
     assert_eq!(st.unreviewed_lines, 0);
     assert_eq!(st.reviewed_blob.as_deref(), Some("blob_b"));
+}
+
+#[test]
+fn proactive_review_reconciles_with_live_blobs_across_migration_and_poller_lag() {
+    use coderabbit_steward::coverage::{FileCoverageState, apply_proactive_review};
+
+    let t1: Timestamp = "2026-11-24T10:05:00Z".parse().unwrap();
+
+    // 1. Pre-migration row with current_blob = None while live tree moved to blob_b:
+    // completing an older snapshot A must preserve pending B and backfill current_blob.
+    let mut map = HashMap::new();
+    map.insert(
+        "src/lib.rs".to_string(),
+        FileCoverageState {
+            path: "src/lib.rs".into(),
+            reviewed_blob: Some("blob_a".into()),
+            current_blob: None,
+            reviewed_commit: Some("c1".into()),
+            by: Some("pr".into()),
+            unreviewed_lines: 18,
+            unreviewed_since: Some(t1.to_string()),
+            excluded: false,
+        },
+    );
+    let live_b = HashMap::from([("src/lib.rs".to_string(), "blob_b".to_string())]);
+    apply_proactive_review(
+        &mut map,
+        &[CommitFileChange {
+            path: "src/lib.rs".into(),
+            blob_sha: Some("blob_a".into()),
+            lines_changed: 10,
+            removed: false,
+        }],
+        "snap_a",
+        Some(&live_b),
+    );
+    let st = map.get("src/lib.rs").unwrap();
+    assert_eq!(st.unreviewed_lines, 18);
+    assert_eq!(st.current_blob.as_deref(), Some("blob_b"));
+
+    // 2. Poller lags at blob_a while proactive review already reviewed live blob_b:
+    // reconciliation against live_b must accept blob_b, and a subsequent poll of blob_b
+    // must not re-add unreviewed lines.
+    map.insert(
+        "src/lib.rs".to_string(),
+        FileCoverageState {
+            path: "src/lib.rs".into(),
+            reviewed_blob: None,
+            current_blob: Some("blob_a".into()),
+            reviewed_commit: None,
+            by: None,
+            unreviewed_lines: 30,
+            unreviewed_since: Some(t1.to_string()),
+            excluded: false,
+        },
+    );
+    apply_proactive_review(
+        &mut map,
+        &[CommitFileChange {
+            path: "src/lib.rs".into(),
+            blob_sha: Some("blob_b".into()),
+            lines_changed: 30,
+            removed: false,
+        }],
+        "snap_b",
+        Some(&live_b),
+    );
+    let st = map.get("src/lib.rs").unwrap();
+    assert_eq!(st.unreviewed_lines, 0);
+    assert_eq!(st.reviewed_blob.as_deref(), Some("blob_b"));
+    assert_eq!(st.current_blob.as_deref(), Some("blob_b"));
+
+    apply_commit_changes(
+        &mut map,
+        &[CommitFileChange {
+            path: "src/lib.rs".into(),
+            blob_sha: Some("blob_b".into()),
+            lines_changed: 12,
+            removed: false,
+        }],
+        &CommitVerdict::Unreviewed { at: t1 },
+    );
+    assert_eq!(map.get("src/lib.rs").unwrap().unreviewed_lines, 0);
 }

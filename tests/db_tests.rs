@@ -220,6 +220,39 @@ async fn stale_revue_coverage_without_blob_preserves_unreviewed_lines() {
     let row_same = after_same.iter().find(|f| f.path == "src/lib.rs").unwrap();
     assert_eq!(row_same.unreviewed_lines, 0);
     assert_eq!(row_same.by.as_deref(), Some("revue"));
+
+    // File subsequently moves from blob_b1 to blob_b2 while reviewed_commit stays commit_new:
+    // a delayed Revue report for commit_new + blob_b1 must preserve current_blob=blob_b2 and unreviewed_lines.
+    db.upsert_file_coverage(
+        repo,
+        &FileCoverageState {
+            path: "src/lib.rs".to_string(),
+            reviewed_blob: Some("blob_b1".to_string()),
+            current_blob: Some("blob_b2".to_string()),
+            reviewed_commit: Some("commit_new".to_string()),
+            by: Some("coderabbit".to_string()),
+            unreviewed_lines: 12,
+            unreviewed_since: Some("2026-11-22T11:00:00Z".to_string()),
+            excluded: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let after_stale_blob = db
+        .apply_revue_coverage(
+            repo,
+            "commit_new",
+            &[("src/lib.rs".to_string(), Some("blob_b1".to_string()))],
+        )
+        .await
+        .unwrap();
+    let row_stale = after_stale_blob
+        .iter()
+        .find(|f| f.path == "src/lib.rs")
+        .unwrap();
+    assert_eq!(row_stale.unreviewed_lines, 12);
+    assert_eq!(row_stale.current_blob.as_deref(), Some("blob_b2"));
 }
 
 #[tokio::test]

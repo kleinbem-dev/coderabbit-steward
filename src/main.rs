@@ -6,7 +6,6 @@ use coderabbit_steward::actuator::revue::RevueClient;
 use coderabbit_steward::api::{AppState, build_router};
 use coderabbit_steward::budget::BudgetSnapshot;
 use coderabbit_steward::config::{Config, Mode, resolve_web_dir};
-use coderabbit_steward::coverage::apply_proactive_review;
 use coderabbit_steward::db::Db;
 use coderabbit_steward::findings::render_findings_issue_body;
 use coderabbit_steward::ingest::poll::GitHubPoller;
@@ -15,7 +14,7 @@ use coderabbit_steward::scheduler::{QueueCandidate, RepoScheduleInput, Scheduled
 use coderabbit_steward::synthetic::{batch_from_paths, select_proactive_batch};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -439,19 +438,23 @@ async fn run_scheduler_tick(
                             continue;
                         }
                     };
-                    let mut cov_map: HashMap<_, _> = db
-                        .list_file_coverage(&full)
-                        .await?
-                        .into_iter()
-                        .map(|f| (f.path.clone(), f))
-                        .collect();
-                    apply_proactive_review(
-                        &mut cov_map,
+                    let live_blobs = match actuator
+                        .fetch_tree_blobs(&full, &repo.default_branch)
+                        .await
+                    {
+                        Ok(blobs) => blobs,
+                        Err(err) => {
+                            warn!(repo = %full, pr = pr_u64, error = %err, "failed to fetch default-branch blobs for proactive reconciliation; will retry");
+                            continue;
+                        }
+                    };
+                    db.apply_proactive_coverage(
+                        &full,
                         &reviewed_files,
                         &run.head_sha,
-                    );
-                    let upserts: Vec<_> = cov_map.into_values().collect();
-                    db.commit_coverage_batch(&full, &[], &upserts, None).await?;
+                        &live_blobs,
+                    )
+                    .await?;
 
                     if new_critical > 0
                         && let Some(client) = ntfy

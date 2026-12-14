@@ -766,6 +766,7 @@ impl GitHubPoller {
             existing.into_iter().map(|f| (f.path.clone(), f)).collect();
 
         // First scan: require a complete default-branch tree before advancing any cursor.
+        let mut backfilled_blobs = false;
         let initial_tree_blobs: Option<HashMap<String, String>> = if cursor.is_none() {
             let blobs = self
                 .fetch_full_tree_blobs(repo, default_branch, token)
@@ -773,7 +774,7 @@ impl GitHubPoller {
             let now_str = Timestamp::now().to_string();
             for (path, blob) in &blobs {
                 let excluded = is_excluded_path(path);
-                map.entry(path.clone()).or_insert(FileCoverageState {
+                let entry = map.entry(path.clone()).or_insert(FileCoverageState {
                     path: path.clone(),
                     reviewed_blob: None,
                     current_blob: Some(blob.clone()),
@@ -787,9 +788,25 @@ impl GitHubPoller {
                     },
                     excluded,
                 });
+                if entry.current_blob.is_none() {
+                    entry.current_blob = Some(blob.clone());
+                }
             }
             Some(blobs)
         } else {
+            if let Some(base_sha) = cursor.as_deref()
+                && map.values().any(|f| f.current_blob.is_none())
+            {
+                let cursor_blobs = self.fetch_full_tree_blobs(repo, base_sha, token).await?;
+                for (path, entry) in map.iter_mut() {
+                    if entry.current_blob.is_none()
+                        && let Some(blob) = cursor_blobs.get(path)
+                    {
+                        entry.current_blob = Some(blob.clone());
+                        backfilled_blobs = true;
+                    }
+                }
+            }
             None
         };
 
@@ -825,6 +842,12 @@ impl GitHubPoller {
                     let Some((cmp_val, etag)) =
                         self.get_with_deferred_etag(&cmp_url, token).await?
                     else {
+                        if backfilled_blobs {
+                            let upserts: Vec<FileCoverageState> = map.into_values().collect();
+                            self.db
+                                .commit_coverage_batch(repo, &[], &upserts, None)
+                                .await?;
+                        }
                         return Ok(());
                     };
                     let shas = cmp_val
@@ -846,6 +869,12 @@ impl GitHubPoller {
             };
 
         if commit_shas.is_empty() && cursor.is_some() {
+            if backfilled_blobs {
+                let upserts: Vec<FileCoverageState> = map.into_values().collect();
+                self.db
+                    .commit_coverage_batch(repo, &[], &upserts, None)
+                    .await?;
+            }
             if let Some(etag) = pending_etag {
                 self.db.set_etag(&etag_url, &etag).await?;
             }

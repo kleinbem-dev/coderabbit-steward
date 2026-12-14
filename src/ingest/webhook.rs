@@ -65,14 +65,18 @@ pub async fn handle_webhook_event(
         });
     };
 
-    if let Some(id) = delivery_id
-        && !db.begin_webhook_delivery(id, event, repo).await?
-    {
-        return Ok(WebhookOutcome {
-            ignored: true,
-            message: format!("duplicate completed delivery: {id}"),
-        });
-    }
+    let _delivery_guard = if let Some(id) = delivery_id {
+        let guard = db.acquire_delivery_lock(id).await;
+        if !db.begin_webhook_delivery(id, event, repo).await? {
+            return Ok(WebhookOutcome {
+                ignored: true,
+                message: format!("duplicate completed delivery: {id}"),
+            });
+        }
+        Some(guard)
+    } else {
+        None
+    };
 
     let outcome = match event {
         "check_run" => handle_check_run(db, ntfy, repo, &root).await?,
@@ -395,12 +399,12 @@ async fn handle_pull_request(
     };
     let merged = pr.get("merged").and_then(Value::as_bool).unwrap_or(false);
     let target_state = if merged { "merged-unreviewed" } else { "done" };
-    let updated = db.complete_queue_for_pr(repo, pr_number, target_state).await?;
+    let updated = db
+        .complete_queue_for_pr(repo, pr_number, target_state)
+        .await?;
     if updated > 0 {
         info!(repo, pr_number, target_state, "updated queued PR on close");
-        if merged
-            && let (Some(revue_client), Ok(pr_u64)) = (revue, u64::try_from(pr_number))
-        {
+        if merged && let (Some(revue_client), Ok(pr_u64)) = (revue, u64::try_from(pr_number)) {
             revue_client.trigger_advisory_review(repo, pr_u64, "merged-unreviewed");
         }
     }
