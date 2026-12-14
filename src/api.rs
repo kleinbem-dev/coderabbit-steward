@@ -46,6 +46,9 @@ pub struct FleetRepoBudget {
     pub coverage_pct: f64,
     pub open_findings: usize,
     pub proactive_enabled: bool,
+    pub shepherd_enabled: bool,
+    pub is_fork: bool,
+    pub fork_parent: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,6 +56,9 @@ pub struct RepoDetailResponse {
     pub repo: String,
     pub stars: i64,
     pub proactive_enabled: bool,
+    pub shepherd_enabled: bool,
+    pub is_fork: bool,
+    pub fork_parent: Option<String>,
     pub budget: BudgetSnapshot,
     pub coverage: CoverageSummary,
     pub spends: Vec<SpendRow>,
@@ -94,7 +100,8 @@ pub struct PatchSettingsRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct PatchRepoRequest {
-    pub proactive_enabled: bool,
+    pub proactive_enabled: Option<bool>,
+    pub shepherd_enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -336,6 +343,9 @@ async fn get_fleet_budget(
             coverage_pct: cov_pct,
             open_findings: open_f,
             proactive_enabled: r.proactive_enabled != 0,
+            shepherd_enabled: r.shepherd_enabled != 0,
+            is_fork: r.is_fork != 0,
+            fork_parent: r.fork_parent.clone(),
         });
     }
 
@@ -369,6 +379,9 @@ async fn get_repo_detail(
     let repo_row = repos.into_iter().find(|r| r.owner == owner && r.name == repo);
     let stars = repo_row.as_ref().map_or(0, |r| r.stars);
     let proactive_enabled = repo_row.as_ref().is_none_or(|r| r.proactive_enabled != 0);
+    let shepherd_enabled = repo_row.as_ref().is_none_or(|r| r.shepherd_enabled != 0);
+    let is_fork = repo_row.as_ref().is_some_and(|r| r.is_fork != 0);
+    let fork_parent = repo_row.as_ref().and_then(|r| r.fork_parent.clone());
     let ledger = state
         .db
         .load_budget_ledger(&full)
@@ -400,6 +413,9 @@ async fn get_repo_detail(
         repo: full.clone(),
         stars,
         proactive_enabled,
+        shepherd_enabled,
+        is_fork,
+        fork_parent,
         budget: ledger.snapshot(now),
         coverage: coverage::summarize(&full, &cov_files, now),
         spends,
@@ -626,17 +642,28 @@ async fn patch_repo(
     Path((owner, repo)): Path<(String, String)>,
     Json(req): Json<PatchRepoRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let updated = state
-        .db
-        .set_repo_proactive(&owner, &repo, req.proactive_enabled)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if !updated {
-        return Err((StatusCode::NOT_FOUND, "repository not found".to_string()));
+    if req.proactive_enabled.is_none() && req.shepherd_enabled.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "set proactive_enabled or shepherd_enabled".to_string(),
+        ));
+    }
+    let not_found = || (StatusCode::NOT_FOUND, "repository not found".to_string());
+    let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    if let Some(enabled) = req.proactive_enabled
+        && !state.db.set_repo_proactive(&owner, &repo, enabled).await.map_err(internal)?
+    {
+        return Err(not_found());
+    }
+    if let Some(enabled) = req.shepherd_enabled
+        && !state.db.set_repo_shepherd(&owner, &repo, enabled).await.map_err(internal)?
+    {
+        return Err(not_found());
     }
     Ok(Json(serde_json::json!({
         "repo": format!("{owner}/{repo}"),
         "proactive_enabled": req.proactive_enabled,
+        "shepherd_enabled": req.shepherd_enabled,
     })))
 }
 
