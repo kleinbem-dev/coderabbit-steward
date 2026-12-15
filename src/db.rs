@@ -989,6 +989,16 @@ impl Db {
         Ok(rows)
     }
 
+    /// `(repo, status, count)` for every repo and status that has findings.
+    pub async fn count_findings_by_status(&self) -> Result<Vec<(String, String, i64)>> {
+        let rows = sqlx::query_as(
+            "SELECT repo, status, COUNT(*) FROM findings GROUP BY repo, status ORDER BY repo, status",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     pub async fn update_finding_status(
         &self,
         id: i64,

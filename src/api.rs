@@ -4,6 +4,7 @@ use crate::budget::BudgetSnapshot;
 use crate::config::Mode;
 use crate::coverage::{self, CoverageSummary};
 use crate::db::{Db, FindingRow, QueueRow, SpendRow};
+use crate::findings::{FINDING_STATUSES, is_open_status};
 use crate::ingest::webhook::{handle_webhook_event, verify_signature};
 use crate::synthetic::split_full_repo_batches;
 use axum::body::Bytes;
@@ -15,6 +16,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use subtle::ConstantTimeEq;
 use tower_http::cors::CorsLayer;
@@ -49,6 +51,30 @@ pub struct FleetRepoBudget {
     pub shepherd_enabled: bool,
     pub is_fork: bool,
     pub fork_parent: Option<String>,
+}
+
+/// Open findings of one repo, by status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingCounts {
+    pub new: i64,
+    pub real: i64,
+    pub needs_martin: i64,
+}
+
+/// One tracked repo with its toggles, without the budget and coverage that
+/// `/api/v1/budget` computes per repo. For scripts that only pick repos.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoSummary {
+    pub repo: String,
+    pub owner: String,
+    pub name: String,
+    pub default_branch: String,
+    pub stars: i64,
+    pub proactive_enabled: bool,
+    pub shepherd_enabled: bool,
+    pub is_fork: bool,
+    pub fork_parent: Option<String>,
+    pub findings: FindingCounts,
 }
 
 #[derive(Debug, Serialize)]
@@ -120,6 +146,7 @@ pub fn build_router(state: AppState, web_dir: Option<PathBuf>) -> Router {
     let protected = Router::new()
         .route("/api/v1/budget", get(get_fleet_budget))
         .route("/api/v1/budget/{owner}/{repo}", get(get_repo_budget))
+        .route("/api/v1/repos", get(get_repos))
         .route(
             "/api/v1/repo/{owner}/{repo}",
             get(get_repo_detail).patch(patch_repo),
@@ -325,7 +352,7 @@ async fn get_fleet_budget(
             .count();
         let open_f = findings
             .iter()
-            .filter(|f| f.repo == full && (f.status == "new" || f.status == "real" || f.status == "needs-martin"))
+            .filter(|f| f.repo == full && is_open_status(&f.status))
             .count();
         let cov_files = state
             .db
@@ -356,6 +383,42 @@ async fn get_fleet_budget(
     }
 
     out.sort_by(|a, b| b.free.cmp(&a.free).then_with(|| a.repo.cmp(&b.repo)));
+    Ok(Json(out))
+}
+
+async fn get_repos(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<RepoSummary>>, (StatusCode, String)> {
+    let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let repos = state.db.list_repos().await.map_err(internal)?;
+    let mut counts: HashMap<String, FindingCounts> = HashMap::new();
+    for (repo, status, n) in state.db.count_findings_by_status().await.map_err(internal)? {
+        let entry = counts.entry(repo).or_default();
+        match status.as_str() {
+            "new" => entry.new = n,
+            "real" => entry.real = n,
+            "needs-martin" => entry.needs_martin = n,
+            _ => {}
+        }
+    }
+    let out = repos
+        .into_iter()
+        .map(|r| {
+            let repo = format!("{}/{}", r.owner, r.name);
+            RepoSummary {
+                findings: counts.get(&repo).copied().unwrap_or_default(),
+                repo,
+                owner: r.owner,
+                name: r.name,
+                default_branch: r.default_branch,
+                stars: r.stars,
+                proactive_enabled: r.proactive_enabled != 0,
+                shepherd_enabled: r.shepherd_enabled != 0,
+                is_fork: r.is_fork != 0,
+                fork_parent: r.fork_parent,
+            }
+        })
+        .collect();
     Ok(Json(out))
 }
 
@@ -571,10 +634,23 @@ async fn post_revue_coverage(
     Ok(Json(coverage::summarize(&full, &updated, Timestamp::now())))
 }
 
+fn bad_status() -> (StatusCode, String) {
+    (
+        StatusCode::BAD_REQUEST,
+        format!("status must be one of: {}", FINDING_STATUSES.join(", ")),
+    )
+}
+
 async fn get_findings(
     State(state): State<AppState>,
     Query(q): Query<FindingsQuery>,
 ) -> Result<Json<Vec<FindingRow>>, (StatusCode, String)> {
+    // A mistyped filter would read as "no findings" to the nightly worker.
+    if let Some(status) = q.status.as_deref()
+        && !FINDING_STATUSES.contains(&status)
+    {
+        return Err(bad_status());
+    }
     let rows = state
         .db
         .list_findings(q.repo.as_deref(), q.status.as_deref())
@@ -588,6 +664,10 @@ async fn patch_finding(
     Path(id): Path<i64>,
     Json(req): Json<PatchFindingRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    // An unknown status would drop the finding from every list and the issue.
+    if !FINDING_STATUSES.contains(&req.status.as_str()) {
+        return Err(bad_status());
+    }
     let updated = state
         .db
         .update_finding_status(id, &req.status, "api")

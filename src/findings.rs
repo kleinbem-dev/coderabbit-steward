@@ -16,6 +16,14 @@ pub struct ParsedFinding {
     pub code_quote: String,
 }
 
+/// Every status a finding can have; `PATCH /api/v1/findings/{id}` accepts only these.
+pub const FINDING_STATUSES: &[&str] = &["new", "real", "false", "fixed", "needs-martin"];
+
+/// Whether a finding in this status still waits on triage or a fix.
+pub fn is_open_status(status: &str) -> bool {
+    matches!(status, "new" | "real" | "needs-martin")
+}
+
 static RE_BOLD_TITLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\*\*([^*\n]{4,140})\*\*").expect("valid regex"));
 
