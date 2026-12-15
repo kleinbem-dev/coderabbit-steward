@@ -25,7 +25,9 @@ settings and the API; update it with every user-visible change.
   Never edit a merged migration.
 - In `observe` mode the scheduler starts nothing on GitHub; it only finishes review PRs it
   opened earlier. Anything new that acts goes through `scheduler::decide` and respects the mode.
-- A web dependency change needs the new `npmDepsHash` in `nix/package.nix`.
+- The dashboard's npm sources come from `web/package-lock.json` through `importNpmLock`, so a
+  dependency bump needs no hash. A git dependency must stay a public GitHub repo: `nix/package.nix`
+  fetches it over https at evaluation time.
 - Before a PR: `just check` and `nix flake check`. CI's `check` job runs both, plus
   `cargo-machete`.
 - The nightly workers that use this API (`steward-findings`, `pr-shepherd`) live in nix-config
