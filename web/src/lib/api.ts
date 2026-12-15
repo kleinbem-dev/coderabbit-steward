@@ -13,6 +13,9 @@ export interface FleetRepoBudget {
 	coverage_pct: number;
 	open_findings: number;
 	proactive_enabled: boolean;
+	shepherd_enabled: boolean;
+	is_fork: boolean;
+	fork_parent: string | null;
 }
 
 export interface SpendRow {
@@ -71,6 +74,9 @@ export interface RepoDetail {
 	repo: string;
 	stars: number;
 	proactive_enabled: boolean;
+	shepherd_enabled: boolean;
+	is_fork: boolean;
+	fork_parent: string | null;
 	budget: {
 		free: boolean;
 		remaining: number;

@@ -49,6 +49,13 @@ struct GhRepo {
     default_branch: Option<String>,
     archived: Option<bool>,
     fork: Option<bool>,
+    /// Only on the single-repo endpoint, not in listings.
+    parent: Option<GhParent>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhParent {
+    full_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,16 +275,12 @@ impl GitHubPoller {
                 };
                 for repo in repos {
                     seen_names.insert(repo.name.to_ascii_lowercase());
-                    if repo.archived.unwrap_or(false)
-                        || repo.is_private
-                        || repo.fork.unwrap_or(false)
-                    {
+                    if repo.archived.unwrap_or(false) || repo.is_private {
                         if self.db.delete_repo(&repo.owner.login, &repo.name).await? {
                             info!(
                                 repo = %format!("{}/{}", repo.owner.login, repo.name),
                                 archived = repo.archived.unwrap_or(false),
                                 private = repo.is_private,
-                                fork = repo.fork.unwrap_or(false),
                                 "removed excluded repository from tracking"
                             );
                         }
@@ -293,6 +296,15 @@ impl GitHubPoller {
                             branch,
                         )
                         .await?;
+                    if repo.fork.unwrap_or(false) {
+                        let (o, n) = (repo.owner.login.as_str(), repo.name.as_str());
+                        let parent = if self.db.fork_parent_missing(o, n).await? {
+                            self.fetch_fork_parent(o, n, &token).await
+                        } else {
+                            None
+                        };
+                        self.db.set_repo_fork(o, n, parent.as_deref()).await?;
+                    }
                 }
             }
 
@@ -321,7 +333,7 @@ impl GitHubPoller {
                         true
                     } else if resp.status().is_success() {
                         resp.json::<GhRepo>().await.ok().is_some_and(|r| {
-                            r.is_private || r.archived.unwrap_or(false) || r.fork.unwrap_or(false)
+                            r.is_private || r.archived.unwrap_or(false)
                         })
                     } else {
                         false
@@ -538,6 +550,22 @@ impl GitHubPoller {
             .json()
             .await?;
         Ok(val)
+    }
+
+    /// A fork's upstream `owner/name`. Listings omit `parent`, so this costs one
+    /// call per fork, made only while it is unknown.
+    async fn fetch_fork_parent(&self, owner: &str, name: &str, token: &str) -> Option<String> {
+        let url = format!("{}/repos/{owner}/{name}", self.config.github_api_base);
+        match self.get_json(&url, token).await {
+            Ok(val) => serde_json::from_value::<GhRepo>(val)
+                .ok()
+                .and_then(|r| r.parent)
+                .map(|p| p.full_name),
+            Err(err) => {
+                warn!(repo = %format!("{owner}/{name}"), error = %err, "fork parent lookup failed");
+                None
+            }
+        }
     }
 
     /// Fetch a URL using stored ETag without committing the new ETag until the caller succeeds.

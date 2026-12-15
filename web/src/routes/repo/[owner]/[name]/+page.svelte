@@ -9,6 +9,7 @@
 	let prBusy = $state(false);
 	let fullBusy = $state(false);
 	let proactiveBusy = $state(false);
+	let shepherdBusy = $state(false);
 	let queueBusy = $state(false);
 	let actionMsg = $state<string | null>(null);
 
@@ -87,6 +88,28 @@
 		}
 	}
 
+	async function toggleShepherd() {
+		if (shepherdBusy || !detail) return;
+		const next = !detail.shepherd_enabled;
+		shepherdBusy = true;
+		actionMsg = null;
+		try {
+			await apiFetch(`/api/v1/repo/${owner}/${name}`, {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ shepherd_enabled: next })
+			});
+			actionMsg = next
+				? 'pr-shepherd will re-run infra failures and answer review threads on this repo.'
+				: 'pr-shepherd will leave this repo alone.';
+			await load();
+		} catch (e) {
+			actionMsg = e instanceof Error ? e.message : String(e);
+		} finally {
+			shepherdBusy = false;
+		}
+	}
+
 	async function deleteQueueItem(id: number) {
 		if (queueBusy) return;
 		queueBusy = true;
@@ -127,6 +150,12 @@
 		<div>
 			<a href="/" class="text-sm text-[var(--fg-muted)] hover:underline">← Fleet</a>
 			<h1 class="text-xl font-semibold mt-1">{owner}/{name}</h1>
+			{#if detail?.is_fork}
+				<p class="text-xs text-[var(--fg-muted)]">
+					Fork{#if detail.fork_parent} of
+						<a href="https://github.com/{detail.fork_parent}" class="hover:underline">{detail.fork_parent}</a>{/if}
+				</p>
+			{/if}
 		</div>
 		<div class="flex flex-wrap items-center gap-2 text-sm">
 			<input
@@ -158,6 +187,13 @@
 					onclick={toggleProactive}
 				>
 					Proactive: {detail.proactive_enabled ? 'On' : 'Paused'}
+				</button>
+				<button
+					class="px-3 py-1 rounded border border-[var(--border)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+					disabled={shepherdBusy}
+					onclick={toggleShepherd}
+				>
+					Shepherd: {detail.shepherd_enabled ? 'On' : 'Off'}
 				</button>
 			{/if}
 		</div>

@@ -6,6 +6,11 @@
 	let loading = $state(true);
 	let error = $state<string | null>(null);
 	let togglingRepo = $state<string | null>(null);
+	let kind = $state<'all' | 'own' | 'forks'>('all');
+	const shown = $derived(
+		repos.filter((r) => kind === 'all' || (kind === 'forks') === r.is_fork)
+	);
+	const forkCount = $derived(repos.filter((r) => r.is_fork).length);
 
 	async function load() {
 		try {
@@ -18,14 +23,14 @@
 		}
 	}
 
-	async function toggleProactive(r: FleetRepoBudget) {
+	async function toggleRepo(r: FleetRepoBudget, field: 'proactive_enabled' | 'shepherd_enabled') {
 		if (togglingRepo) return;
 		togglingRepo = r.repo;
 		try {
 			await apiFetch(`/api/v1/repo/${r.owner}/${r.name}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ proactive_enabled: !r.proactive_enabled })
+				body: JSON.stringify({ [field]: !r[field] })
 			});
 			await load();
 		} catch (e) {
@@ -43,9 +48,21 @@
 <div class="space-y-4">
 	<div class="flex items-center justify-between">
 		<h1 class="text-xl font-semibold">Fleet Budget Overview</h1>
+		<div class="flex items-center gap-2 text-sm">
+			<label for="repo-kind" class="text-[var(--fg-muted)]">Show</label>
+			<select
+				id="repo-kind"
+				class="px-2 py-1 rounded border border-[var(--border)] bg-transparent"
+				bind:value={kind}
+			>
+				<option value="all">All ({repos.length})</option>
+				<option value="own">Own ({repos.length - forkCount})</option>
+				<option value="forks">Forks ({forkCount})</option>
+			</select>
 		<button class="px-3 py-1.5 text-sm rounded border border-[var(--border)]" onclick={load}>
 			Refresh
 		</button>
+		</div>
 	</div>
 
 	{#if error}
@@ -67,13 +84,22 @@
 						<th class="px-4 py-2.5">Coverage</th>
 						<th class="px-4 py-2.5">Findings</th>
 						<th class="px-4 py-2.5">Proactive</th>
+						<th class="px-4 py-2.5" title="pr-shepherd: re-run infra-failed PR jobs, answer review threads">Shepherd</th>
 					</tr>
 				</thead>
 				<tbody>
-					{#each repos as r (r.repo)}
+					{#each shown as r (r.repo)}
 						<tr class="border-b border-[var(--border)] last:border-b-0">
 							<td class="px-4 py-2.5 font-medium">
 								<a href="/repo/{r.owner}/{r.name}" class="hover:underline">{r.repo}</a>
+								{#if r.is_fork}
+									<span
+										class="ml-1.5 px-1.5 py-0.5 text-xs rounded border border-[var(--border)] text-[var(--fg-muted)]"
+										title={r.fork_parent ? `Fork of ${r.fork_parent}` : 'Fork'}
+									>
+										fork{r.fork_parent ? ` of ${r.fork_parent}` : ''}
+									</span>
+								{/if}
 							</td>
 							<td class="px-4 py-2.5">
 								{#if r.free}
@@ -93,9 +119,20 @@
 									class:text-emerald-500={r.proactive_enabled}
 									class:text-[var(--fg-muted)]={!r.proactive_enabled}
 									disabled={togglingRepo === r.repo}
-									onclick={() => toggleProactive(r)}
+									onclick={() => toggleRepo(r, 'proactive_enabled')}
 								>
 									{r.proactive_enabled ? 'On' : 'Paused'}
+								</button>
+							</td>
+							<td class="px-4 py-2.5">
+								<button
+									class="px-2 py-0.5 text-xs rounded border border-[var(--border)] disabled:opacity-50"
+									class:text-emerald-500={r.shepherd_enabled}
+									class:text-[var(--fg-muted)]={!r.shepherd_enabled}
+									disabled={togglingRepo === r.repo}
+									onclick={() => toggleRepo(r, 'shepherd_enabled')}
+								>
+									{r.shepherd_enabled ? 'On' : 'Off'}
 								</button>
 							</td>
 						</tr>
