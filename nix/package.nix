@@ -79,6 +79,8 @@ rustPlatform.buildRustPackage (finalAttrs: {
   };
 
   checkType = "debug";
+  # The API tests serve on a loopback port.
+  __darwinAllowLocalNetworking = true;
 
   postInstall = ''
     mkdir -p $out/share/coderabbit-steward/web

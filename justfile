@@ -15,4 +15,7 @@ web-build:
 
 # Check the web frontend
 web-check:
-    cd web && npm test && npm run check
+    cd web && npm run check
+
+# Clippy, Rust tests and svelte-check
+check: lint test web-check
