@@ -123,7 +123,7 @@ async fn triage_rejects_unknown_status_and_filters_encode_their_values() {
 
     // A value with query syntax in it stays one value.
     let rows: Vec<Value> = api
-        .get("/api/v1/findings", &[("repo", "kleinbem/alpha&status=new")])
+        .get("/api/v1/findings", &[("repo", "kleinbem/alpha&status=needs-martin")])
         .await
         .unwrap();
     assert!(rows.is_empty());

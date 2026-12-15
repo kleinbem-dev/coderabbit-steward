@@ -16,13 +16,13 @@ CodeRabbit's free plan reviews about one PR per hour per repo. The steward watch
 nix build            # ./result/bin/cr-steward, dashboard included
 nix develop          # or: cargo, node and just for working on it
 
-cr-steward daemon --listen 127.0.0.1:8484 --database-url 'sqlite://steward.db?mode=rwc'
+./result/bin/cr-steward daemon --listen 127.0.0.1:8484 --database-url 'sqlite://steward.db?mode=rwc'
 ```
 
 Then, in a second terminal:
 
 ```bash
-cr-steward free kleinbem/nix-config   # exit 0 = free, 1 = rate-limited, 2 = error
+./result/bin/cr-steward free kleinbem/nix-config   # exit 0 = free, 1 = rate-limited, 2 = error
 ```
 
 Without GitHub credentials the daemon serves the API and dashboard but polls nothing. Give it a GitHub App (`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_FILE`) or a token (`GITHUB_TOKEN`) to fill the budget and coverage.
@@ -31,7 +31,7 @@ Without GitHub credentials the daemon serves the API and dashboard but polls not
 
 | Mode | What it does on GitHub |
 |---|---|
-| `observe` (default) | Nothing. It still records observations, budget and coverage in its database. |
+| `observe` (default) | Starts nothing. It still records observations, budget and coverage, and finishes review PRs it opened in another mode. |
 | `on-demand` | Re-applies `cr-review` on queued PRs, and runs explicitly requested full-repo reviews. |
 | `full` | Also opens proactive review PRs on quiet repos. |
 
