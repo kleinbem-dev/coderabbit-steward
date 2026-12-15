@@ -530,6 +530,101 @@ impl GitHubActuator {
             .collect())
     }
 
+    /// Fetch every blob path and SHA on a ref/tree (such as the default branch), walking subtrees
+    /// iteratively if GitHub truncates the recursive tree response.
+    pub async fn fetch_tree_blobs(
+        &mut self,
+        repo: &str,
+        tree_ref: &str,
+    ) -> Result<HashMap<String, String>> {
+        let token = self.read_token_for_repo(repo).await?;
+        let tree_url = format!(
+            "{}/repos/{repo}/git/trees/{tree_ref}?recursive=1",
+            self.config.github_api_base
+        );
+        let tree_val: Value = self
+            .client
+            .get(&tree_url)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(USER_AGENT, "coderabbit-steward/0.1")
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let truncated = tree_val
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if !truncated {
+            let entries = tree_val
+                .get("tree")
+                .and_then(Value::as_array)
+                .context("tree response missing tree array")?;
+            let mut blobs = HashMap::new();
+            for entry in entries {
+                if entry.get("type").and_then(Value::as_str) == Some("blob")
+                    && let (Some(path), Some(sha)) = (
+                        entry.get("path").and_then(Value::as_str),
+                        entry.get("sha").and_then(Value::as_str),
+                    )
+                {
+                    blobs.insert(path.to_string(), sha.to_string());
+                }
+            }
+            return Ok(blobs);
+        }
+
+        let mut blobs = HashMap::new();
+        let mut stack: Vec<(String, String)> = vec![(String::new(), tree_ref.to_string())];
+        while let Some((prefix, cur_ref)) = stack.pop() {
+            let url = format!(
+                "{}/repos/{repo}/git/trees/{cur_ref}",
+                self.config.github_api_base
+            );
+            let val: Value = self
+                .client
+                .get(&url)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .header(USER_AGENT, "coderabbit-steward/0.1")
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let entries = val
+                .get("tree")
+                .and_then(Value::as_array)
+                .context("subtree response missing tree array")?;
+            for entry in entries {
+                let Some(name) = entry.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(sha) = entry.get("sha").and_then(Value::as_str) else {
+                    continue;
+                };
+                let full_path = if prefix.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                match entry.get("type").and_then(Value::as_str) {
+                    Some("blob") => {
+                        blobs.insert(full_path, sha.to_string());
+                    }
+                    Some("tree") => {
+                        stack.push((full_path, sha.to_string()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(blobs)
+    }
+
     /// Check whether a PR's head commit has a finished CodeRabbit check run.
     pub async fn pr_coderabbit_outcome(&mut self, repo: &str, head_sha: &str) -> Result<Option<CheckRunOutcome>> {
         let token = self.read_token_for_repo(repo).await?;

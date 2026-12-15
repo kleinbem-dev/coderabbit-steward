@@ -19,6 +19,9 @@ pub struct ParsedFinding {
 static RE_BOLD_TITLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\*\*([^*\n]{4,140})\*\*").expect("valid regex"));
 
+static RE_HTML_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<[^>]+>").expect("valid regex"));
+
 static RE_OUTSIDE_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)`([^`\n]+)`(?:\s*\((\d+)(?:-\d+)?\))?:\s*\n+(.+?)(?:\n---|\z)")
         .expect("valid regex")
@@ -62,22 +65,27 @@ fn stable_hunk_quote(diff_hunk: &str) -> String {
 
 /// Read severity from explicit CodeRabbit badge header lines rather than explanation prose.
 fn detect_severity_and_category(body: &str) -> (String, String) {
-    let header: String = body
+    let raw_header: String = body
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.trim().starts_with("<!--"))
         .take(3)
         .collect::<Vec<_>>()
-        .join("\n")
-        .to_ascii_lowercase();
+        .join("\n");
+    let header = RE_HTML_TAG.replace_all(&raw_header, "").to_ascii_lowercase();
+    let has_badge = |label: &str| {
+        RE_BOLD_TITLE
+            .captures_iter(&header)
+            .any(|c| c[1].trim() == label)
+    };
 
-    let severity = if header.contains("**critical**") || header.contains("🔴") {
+    let severity = if has_badge("critical") || header.contains("🔴") {
         "critical"
-    } else if header.contains("**major**")
+    } else if has_badge("major")
         || header.contains("🟠")
         || header.contains("potential issue")
     {
         "major"
-    } else if header.contains("**nitpick**") || header.contains("🧹") {
+    } else if has_badge("nitpick") || header.contains("🧹") {
         "nitpick"
     } else {
         "minor"
