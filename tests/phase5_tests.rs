@@ -168,6 +168,47 @@ async fn full_review_enqueues_batches_and_revue_endpoint_updates_coverage() {
     assert_eq!(resp.status(), StatusCode::OK);
     let repos = db.list_repos().await.unwrap();
     assert_eq!(repos[0].proactive_enabled, 0);
+    assert_eq!(repos[0].shepherd_enabled, 1, "shepherd defaults on and is untouched");
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::patch("/api/v1/repo/kleinbem/demo")
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"shepherd_enabled":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let repos = db.list_repos().await.unwrap();
+    assert_eq!(repos[0].shepherd_enabled, 0);
+    assert_eq!(repos[0].proactive_enabled, 0, "proactive is untouched");
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::patch("/api/v1/repo/kleinbem/demo")
+                .header("Content-Type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2b'. Marking a fork switches both toggles off once; later choices stick.
+    db.set_repo_fork("kleinbem", "demo", Some("upstream/demo")).await.unwrap();
+    let repos = db.list_repos().await.unwrap();
+    assert_eq!(repos[0].is_fork, 1);
+    assert_eq!(repos[0].fork_parent.as_deref(), Some("upstream/demo"));
+    assert_eq!(repos[0].shepherd_enabled, 0);
+    assert!(!db.fork_parent_missing("kleinbem", "demo").await.unwrap());
+    db.set_repo_shepherd("kleinbem", "demo", true).await.unwrap();
+    db.set_repo_fork("kleinbem", "demo", None).await.unwrap();
+    let repos = db.list_repos().await.unwrap();
+    assert_eq!(repos[0].shepherd_enabled, 1, "a re-mark keeps the user's choice");
+    assert_eq!(repos[0].fork_parent.as_deref(), Some("upstream/demo"));
 
     // 2c. Delete a single queue item, then clear the remaining waiting queue
     let first_id = queue[0].id;
