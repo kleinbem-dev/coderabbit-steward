@@ -39,7 +39,7 @@ let
     src = "${localSrc}/web";
 
     npmDepsFetcherVersion = 2;
-    npmDepsHash = "sha256-gbgCVqhGHi6MBy4mWHFzYxWbDvFh2SCiO9iWr4flRTI=";
+    npmDepsHash = "sha256-rea88hfjL3zt/Z5kvCIVgLKlZzHftYZ1tfIpNMByld0=";
 
     strictDeps = true;
     __structuredAttrs = true;
@@ -79,6 +79,8 @@ rustPlatform.buildRustPackage (finalAttrs: {
   };
 
   checkType = "debug";
+  # The API tests serve on a loopback port.
+  __darwinAllowLocalNetworking = true;
 
   postInstall = ''
     mkdir -p $out/share/coderabbit-steward/web

@@ -1,16 +1,16 @@
 use crate::budget::{BudgetLedger, Confidence, SpendRecord, SpendState};
 use crate::config::Mode;
-use crate::coverage::FileCoverageState;
+use crate::coverage::{CommitFileChange, FileCoverageState, apply_proactive_review};
 use crate::findings::{ParsedFinding, compute_fingerprint};
 use anyhow::{Context, Result};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{FromRow, SqlitePool};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 pub fn now_rfc3339() -> String {
     Timestamp::now().to_string()
@@ -21,6 +21,7 @@ pub struct Db {
     pub pool: SqlitePool,
     ledger_lock: Arc<Mutex<()>>,
     coverage_lock: Arc<Mutex<()>>,
+    delivery_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -52,6 +53,7 @@ pub struct BudgetStateRow {
     pub next_free_at: Option<String>,
     pub confidence: String,
     pub fleet_cooldown_until: Option<String>,
+    pub throttle_observed_at: Option<String>,
     pub updated_at: String,
 }
 
@@ -143,6 +145,7 @@ impl Db {
             pool,
             ledger_lock: Arc::new(Mutex::new(())),
             coverage_lock: Arc::new(Mutex::new(())),
+            delivery_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
 
@@ -331,9 +334,133 @@ impl Db {
         Ok(res.rows_affected() > 0)
     }
 
+    /// Record a check_run observation, allowing a previously recorded `in_progress` check_run
+    /// to transition once to a completed outcome so polling can recover missed completion webhooks.
+    pub async fn record_check_run_observation(
+        &self,
+        repo: &str,
+        github_id: i64,
+        pr_number: Option<i64>,
+        payload: &str,
+        outcome_json: &str,
+        is_in_progress: bool,
+    ) -> Result<bool> {
+        let now = now_rfc3339();
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO observations (repo, kind, github_id, pr_number, payload, seen_at, parsed, parse_outcome)
+             VALUES (?1, 'check_run', ?2, ?3, ?4, ?5, 1, ?6)",
+        )
+        .bind(repo)
+        .bind(github_id)
+        .bind(pr_number)
+        .bind(payload)
+        .bind(&now)
+        .bind(outcome_json)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() > 0 {
+            return Ok(true);
+        }
+        if is_in_progress {
+            return Ok(false);
+        }
+        let existing: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT parse_outcome FROM observations WHERE repo = ?1 AND kind = 'check_run' AND github_id = ?2",
+        )
+        .bind(repo)
+        .bind(github_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let was_in_progress = existing
+            .and_then(|(po,)| po)
+            .and_then(|s| serde_json::from_str::<crate::parse::check_run::CheckRunOutcome>(&s).ok())
+            .is_some_and(|o| {
+                matches!(
+                    o,
+                    crate::parse::check_run::CheckRunOutcome::InProgress { .. }
+                )
+            });
+        if !was_in_progress {
+            return Ok(false);
+        }
+        let updated = sqlx::query(
+            "UPDATE observations
+             SET payload = ?1, seen_at = ?2, parse_outcome = ?3, pr_number = COALESCE(?4, pr_number)
+             WHERE repo = ?5 AND kind = 'check_run' AND github_id = ?6",
+        )
+        .bind(payload)
+        .bind(&now)
+        .bind(outcome_json)
+        .bind(pr_number)
+        .bind(repo)
+        .bind(github_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() > 0)
+    }
+
+    /// Acquire an exclusive async lock for a single webhook `delivery_id` so concurrent duplicate
+    /// deliveries cannot race each other between `begin_webhook_delivery` and completion.
+    pub async fn acquire_delivery_lock(&self, delivery_id: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self
+                .delivery_locks
+                .lock()
+                .expect("delivery_locks mutex poisoned");
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+            Arc::clone(
+                map.entry(delivery_id.to_string())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        lock.lock_owned().await
+    }
+
+    /// Returns `Ok(true)` if the delivery should be processed (new or previously started without
+    /// completing), or `Ok(false)` if this delivery ID already completed.
+    pub async fn begin_webhook_delivery(
+        &self,
+        delivery_id: &str,
+        event: &str,
+        repo: &str,
+    ) -> Result<bool> {
+        let now = now_rfc3339();
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO webhook_deliveries (delivery_id, event, repo, status, created_at)
+             VALUES (?1, ?2, ?3, 'started', ?4)",
+        )
+        .bind(delivery_id)
+        .bind(event)
+        .bind(repo)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() > 0 {
+            return Ok(true);
+        }
+        let status: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM webhook_deliveries WHERE delivery_id = ?1")
+                .bind(delivery_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(status.is_none_or(|(s,)| s != "completed"))
+    }
+
+    pub async fn complete_webhook_delivery(&self, delivery_id: &str) -> Result<()> {
+        let now = now_rfc3339();
+        sqlx::query(
+            "UPDATE webhook_deliveries SET status = 'completed', completed_at = ?1 WHERE delivery_id = ?2",
+        )
+        .bind(&now)
+        .bind(delivery_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn load_budget_ledger(&self, repo: &str) -> Result<BudgetLedger> {
         let state = sqlx::query_as::<_, BudgetStateRow>(
-            "SELECT repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, updated_at
+            "SELECT repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, throttle_observed_at, updated_at
              FROM budget_state WHERE repo = ?1",
         )
         .bind(repo)
@@ -350,6 +477,10 @@ impl Db {
             ledger.next_free_at = s.next_free_at.as_deref().and_then(|v| v.parse().ok());
             ledger.fleet_cooldown_until = s
                 .fleet_cooldown_until
+                .as_deref()
+                .and_then(|v| v.parse().ok());
+            ledger.throttle_observed_at = s
+                .throttle_observed_at
                 .as_deref()
                 .and_then(|v| v.parse().ok());
             ledger.confidence = Confidence::parse(&s.confidence);
@@ -442,8 +573,8 @@ impl Db {
         let refill_samples_json = serde_json::to_string(&ledger.refill_samples)?;
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO budget_state (repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, updated_at)
-             VALUES (?1, 'pooled', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO budget_state (repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, throttle_observed_at, updated_at)
+             VALUES (?1, 'pooled', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(repo) DO UPDATE SET
                limit_per_hour = excluded.limit_per_hour,
                refill_minutes = excluded.refill_minutes,
@@ -452,6 +583,7 @@ impl Db {
                next_free_at = excluded.next_free_at,
                confidence = excluded.confidence,
                fleet_cooldown_until = excluded.fleet_cooldown_until,
+               throttle_observed_at = excluded.throttle_observed_at,
                updated_at = excluded.updated_at",
         )
         .bind(repo)
@@ -459,9 +591,10 @@ impl Db {
         .bind(i64::from(snap.refill_minutes))
         .bind(&refill_samples_json)
         .bind(i64::from(snap.remaining))
-        .bind(snap.next_free_at.map(|t| t.to_string()))
+        .bind(ledger.next_free_at.map(|t| t.to_string()))
         .bind(snap.confidence.as_str())
-        .bind(snap.fleet_cooldown_until.map(|t| t.to_string()))
+        .bind(ledger.fleet_cooldown_until.map(|t| t.to_string()))
+        .bind(ledger.throttle_observed_at.map(|t| t.to_string()))
         .bind(&now_str)
         .execute(&mut *tx)
         .await?;
@@ -541,7 +674,7 @@ impl Db {
 
     pub async fn list_budget_states(&self) -> Result<Vec<BudgetStateRow>> {
         let rows = sqlx::query_as::<_, BudgetStateRow>(
-            "SELECT repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, updated_at
+            "SELECT repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, throttle_observed_at, updated_at
              FROM budget_state ORDER BY repo",
         )
         .fetch_all(&self.pool)
@@ -551,7 +684,7 @@ impl Db {
 
     pub async fn get_budget_state(&self, repo: &str) -> Result<Option<BudgetStateRow>> {
         let row = sqlx::query_as::<_, BudgetStateRow>(
-            "SELECT repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, updated_at
+            "SELECT repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, throttle_observed_at, updated_at
              FROM budget_state WHERE repo = ?1",
         )
         .bind(repo)
@@ -856,6 +989,16 @@ impl Db {
         Ok(rows)
     }
 
+    /// `(repo, status, count)` for every repo and status that has findings.
+    pub async fn count_findings_by_status(&self) -> Result<Vec<(String, String, i64)>> {
+        let rows = sqlx::query_as(
+            "SELECT repo, status, COUNT(*) FROM findings GROUP BY repo, status ORDER BY repo, status",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     pub async fn update_finding_status(
         &self,
         id: i64,
@@ -992,6 +1135,7 @@ impl Db {
         struct RawRow {
             path: String,
             reviewed_blob: Option<String>,
+            current_blob: Option<String>,
             reviewed_commit: Option<String>,
             by: Option<String>,
             unreviewed_lines: i64,
@@ -999,7 +1143,7 @@ impl Db {
             excluded: i64,
         }
         let rows = sqlx::query_as::<_, RawRow>(
-            "SELECT path, reviewed_blob, reviewed_commit, by, unreviewed_lines, unreviewed_since, excluded
+            "SELECT path, reviewed_blob, current_blob, reviewed_commit, by, unreviewed_lines, unreviewed_since, excluded
              FROM file_coverage WHERE repo = ?1 ORDER BY path",
         )
         .bind(repo)
@@ -1010,6 +1154,7 @@ impl Db {
             .map(|r| FileCoverageState {
                 path: r.path,
                 reviewed_blob: r.reviewed_blob,
+                current_blob: r.current_blob,
                 reviewed_commit: r.reviewed_commit,
                 by: r.by,
                 unreviewed_lines: r.unreviewed_lines,
@@ -1021,10 +1166,11 @@ impl Db {
 
     pub async fn upsert_file_coverage(&self, repo: &str, state: &FileCoverageState) -> Result<()> {
         sqlx::query(
-            "INSERT INTO file_coverage (repo, path, reviewed_blob, reviewed_commit, by, unreviewed_lines, unreviewed_since, excluded)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO file_coverage (repo, path, reviewed_blob, current_blob, reviewed_commit, by, unreviewed_lines, unreviewed_since, excluded)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(repo, path) DO UPDATE SET
                reviewed_blob = excluded.reviewed_blob,
+               current_blob = excluded.current_blob,
                reviewed_commit = excluded.reviewed_commit,
                by = excluded.by,
                unreviewed_lines = excluded.unreviewed_lines,
@@ -1034,6 +1180,7 @@ impl Db {
         .bind(repo)
         .bind(&state.path)
         .bind(&state.reviewed_blob)
+        .bind(&state.current_blob)
         .bind(&state.reviewed_commit)
         .bind(&state.by)
         .bind(state.unreviewed_lines)
@@ -1072,10 +1219,11 @@ impl Db {
         }
         for state in upserts {
             sqlx::query(
-                "INSERT INTO file_coverage (repo, path, reviewed_blob, reviewed_commit, by, unreviewed_lines, unreviewed_since, excluded)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO file_coverage (repo, path, reviewed_blob, current_blob, reviewed_commit, by, unreviewed_lines, unreviewed_since, excluded)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(repo, path) DO UPDATE SET
                    reviewed_blob = excluded.reviewed_blob,
+                   current_blob = excluded.current_blob,
                    reviewed_commit = excluded.reviewed_commit,
                    by = excluded.by,
                    unreviewed_lines = excluded.unreviewed_lines,
@@ -1085,6 +1233,7 @@ impl Db {
             .bind(repo)
             .bind(&state.path)
             .bind(&state.reviewed_blob)
+            .bind(&state.current_blob)
             .bind(&state.reviewed_commit)
             .bind(&state.by)
             .bind(state.unreviewed_lines)
@@ -1109,6 +1258,97 @@ impl Db {
         Ok(())
     }
 
+    /// Serialised read-modify-write for completed proactive reviews against the live default-branch
+    /// tree blobs.
+    pub async fn apply_proactive_coverage(
+        &self,
+        repo: &str,
+        reviewed_files: &[CommitFileChange],
+        commit_sha: &str,
+        live_blobs: &HashMap<String, String>,
+    ) -> Result<()> {
+        let _guard = self.coverage_lock.lock().await;
+        let mut tx = self.pool.begin().await?;
+
+        #[derive(FromRow)]
+        struct RawRow {
+            path: String,
+            reviewed_blob: Option<String>,
+            current_blob: Option<String>,
+            reviewed_commit: Option<String>,
+            by: Option<String>,
+            unreviewed_lines: i64,
+            unreviewed_since: Option<String>,
+            excluded: i64,
+        }
+        let rows = sqlx::query_as::<_, RawRow>(
+            "SELECT path, reviewed_blob, current_blob, reviewed_commit, by, unreviewed_lines, unreviewed_since, excluded
+             FROM file_coverage WHERE repo = ?1",
+        )
+        .bind(repo)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let existing_paths: Vec<String> = rows.iter().map(|r| r.path.clone()).collect();
+        let mut cov_map: HashMap<String, FileCoverageState> = rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.path.clone(),
+                    FileCoverageState {
+                        path: r.path,
+                        reviewed_blob: r.reviewed_blob,
+                        current_blob: r.current_blob,
+                        reviewed_commit: r.reviewed_commit,
+                        by: r.by,
+                        unreviewed_lines: r.unreviewed_lines,
+                        unreviewed_since: r.unreviewed_since,
+                        excluded: r.excluded != 0,
+                    },
+                )
+            })
+            .collect();
+
+        apply_proactive_review(&mut cov_map, reviewed_files, commit_sha, Some(live_blobs));
+
+        for path in existing_paths {
+            if !cov_map.contains_key(&path) {
+                sqlx::query("DELETE FROM file_coverage WHERE repo = ?1 AND path = ?2")
+                    .bind(repo)
+                    .bind(&path)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        for state in cov_map.values() {
+            sqlx::query(
+                "INSERT INTO file_coverage (repo, path, reviewed_blob, current_blob, reviewed_commit, by, unreviewed_lines, unreviewed_since, excluded)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(repo, path) DO UPDATE SET
+                   reviewed_blob = excluded.reviewed_blob,
+                   current_blob = excluded.current_blob,
+                   reviewed_commit = excluded.reviewed_commit,
+                   by = excluded.by,
+                   unreviewed_lines = excluded.unreviewed_lines,
+                   unreviewed_since = excluded.unreviewed_since,
+                   excluded = excluded.excluded",
+            )
+            .bind(repo)
+            .bind(&state.path)
+            .bind(&state.reviewed_blob)
+            .bind(&state.current_blob)
+            .bind(&state.reviewed_commit)
+            .bind(&state.by)
+            .bind(state.unreviewed_lines)
+            .bind(&state.unreviewed_since)
+            .bind(if state.excluded { 1 } else { 0 })
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Serialised read-modify-write for Revue coverage reports: only touches reported paths and
     /// preserves newer unreviewed changes if the report is for a stale commit/blob.
     pub async fn apply_revue_coverage(
@@ -1119,12 +1359,20 @@ impl Db {
     ) -> Result<Vec<FileCoverageState>> {
         let _guard = self.coverage_lock.lock().await;
         let mut tx = self.pool.begin().await?;
+        #[derive(FromRow)]
+        struct ExistingCoverageRow {
+            reviewed_blob: Option<String>,
+            current_blob: Option<String>,
+            reviewed_commit: Option<String>,
+            unreviewed_lines: i64,
+        }
+
         for (path, blob_sha) in reported {
             if crate::coverage::is_excluded_path(path) {
                 continue;
             }
-            let existing: Option<(Option<String>, Option<String>, i64)> = sqlx::query_as(
-                "SELECT reviewed_blob, reviewed_commit, unreviewed_lines
+            let existing = sqlx::query_as::<_, ExistingCoverageRow>(
+                "SELECT reviewed_blob, current_blob, reviewed_commit, unreviewed_lines
                  FROM file_coverage WHERE repo = ?1 AND path = ?2",
             )
             .bind(repo)
@@ -1132,22 +1380,33 @@ impl Db {
             .fetch_optional(&mut *tx)
             .await?;
 
-            // If an existing row already has a different reviewed_commit and newer unreviewed
-            // lines, and the incoming report's blob is absent or does not match, avoid clearing
-            // newer changes.
-            if let Some((ref cur_blob, Some(ref cur_commit), unrev)) = existing
-                && cur_commit != commit_sha
-                && unrev > 0
-                && (blob_sha.is_none() || cur_blob.as_deref() != blob_sha.as_deref())
+            // Preserve pending changes when the incoming report describes an older blob or commit.
+            if let Some(ref ex) = existing
+                && ex.unreviewed_lines > 0
             {
-                continue;
+                let is_stale = if let Some(latest_blob) = ex.current_blob.as_deref() {
+                    match blob_sha.as_deref() {
+                        Some(incoming_blob) => incoming_blob != latest_blob,
+                        None => {
+                            ex.reviewed_commit.as_deref() != Some(commit_sha)
+                                || ex.reviewed_blob.as_deref() != Some(latest_blob)
+                        }
+                    }
+                } else {
+                    ex.reviewed_commit.as_deref().is_some_and(|c| c != commit_sha)
+                        && (blob_sha.is_none() || ex.reviewed_blob.as_deref() != blob_sha.as_deref())
+                };
+                if is_stale {
+                    continue;
+                }
             }
 
             sqlx::query(
-                "INSERT INTO file_coverage (repo, path, reviewed_blob, reviewed_commit, by, unreviewed_lines, unreviewed_since, excluded)
-                 VALUES (?1, ?2, ?3, ?4, 'revue', 0, NULL, 0)
+                "INSERT INTO file_coverage (repo, path, reviewed_blob, current_blob, reviewed_commit, by, unreviewed_lines, unreviewed_since, excluded)
+                 VALUES (?1, ?2, ?3, ?3, ?4, 'revue', 0, NULL, 0)
                  ON CONFLICT(repo, path) DO UPDATE SET
                    reviewed_blob = COALESCE(excluded.reviewed_blob, file_coverage.reviewed_blob),
+                   current_blob = COALESCE(excluded.current_blob, file_coverage.current_blob),
                    reviewed_commit = excluded.reviewed_commit,
                    by = 'revue',
                    unreviewed_lines = 0,
