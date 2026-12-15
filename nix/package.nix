@@ -2,6 +2,8 @@
   lib,
   rustPlatform,
   buildNpmPackage,
+  importNpmLock,
+  nodejs,
   pkg-config,
   sqlite,
   versionCheckHook,
@@ -33,13 +35,47 @@ let
     ];
   };
 
+  # Git dependencies are locked as git+ssh URLs, which need a key to fetch.
+  # Fetch the same commit over https instead and `npm pack` it, as npm does
+  # for a git dependency: only the package's `files` end up in node_modules.
+  gitPackages = lib.filterAttrs (
+    _: p: lib.hasPrefix "git+ssh://git@github.com/" (p.resolved or "")
+  ) (lib.importJSON ../web/package-lock.json).packages;
+  gitSource =
+    p:
+    let
+      parts = lib.splitString "#" (lib.removePrefix "git+ssh://git@github.com/" p.resolved);
+      repo = lib.removeSuffix ".git" (lib.head parts);
+    in
+    runCommand "${baseNameOf repo}-${lib.last parts}.tgz"
+      {
+        src = builtins.fetchGit {
+          url = "https://github.com/${repo}";
+          rev = lib.last parts;
+          allRefs = true;
+        };
+        nativeBuildInputs = [ nodejs ];
+      }
+      ''
+        export HOME="$TMPDIR"
+        cp -r "$src" package && chmod -R u+w package
+        mkdir "$TMPDIR/out"
+        (cd package && npm pack --ignore-scripts --pack-destination "$TMPDIR/out")
+        mv "$TMPDIR"/out/*.tgz "$out"
+      '';
+
   web = buildNpmPackage {
     pname = "coderabbit-steward-web";
     inherit version;
     src = "${localSrc}/web";
 
-    npmDepsFetcherVersion = 2;
-    npmDepsHash = "sha256-YsUj4kr2CI8NU6qJ8E83D/4r8wRnQ+CgqWTpO0obYkw=";
+    # Sources come from the lock's own integrity hashes, so a dependency bump
+    # (Dependabot) needs no npmDepsHash edit here.
+    npmDeps = importNpmLock {
+      npmRoot = ../web;
+      packageSourceOverrides = lib.mapAttrs (_: gitSource) gitPackages;
+    };
+    inherit (importNpmLock) npmConfigHook;
 
     strictDeps = true;
     __structuredAttrs = true;
