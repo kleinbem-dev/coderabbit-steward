@@ -137,6 +137,7 @@ pub fn batch_from_paths(
         let mut st = by_path.get(p.as_str()).map(|f| (*f).clone()).unwrap_or(FileCoverageState {
             path: p.clone(),
             reviewed_blob: None,
+            current_blob: None,
             reviewed_commit: None,
             by: None,
             unreviewed_lines: 1,

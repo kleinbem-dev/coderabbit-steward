@@ -1,21 +1,22 @@
 use anyhow::{Context, Result};
+use clap::builder::PossibleValuesParser;
 use clap::{Args, Parser, Subcommand};
 use coderabbit_steward::actuator::github::GitHubActuator;
 use coderabbit_steward::actuator::ntfy::NtfyClient;
 use coderabbit_steward::actuator::revue::RevueClient;
-use coderabbit_steward::api::{AppState, build_router};
+use coderabbit_steward::api::{AppState, RepoSummary, build_router};
 use coderabbit_steward::budget::BudgetSnapshot;
+use coderabbit_steward::client::{ApiClient, resolve_api_token};
 use coderabbit_steward::config::{Config, Mode, resolve_web_dir};
-use coderabbit_steward::coverage::{CommitVerdict, apply_commit_changes};
 use coderabbit_steward::db::Db;
-use coderabbit_steward::findings::render_findings_issue_body;
+use coderabbit_steward::findings::{FINDING_STATUSES, render_findings_issue_body};
 use coderabbit_steward::ingest::poll::GitHubPoller;
 use coderabbit_steward::parse::check_run::CheckRunOutcome;
 use coderabbit_steward::scheduler::{QueueCandidate, RepoScheduleInput, ScheduledAction, decide};
 use coderabbit_steward::synthetic::{batch_from_paths, select_proactive_batch};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -28,9 +29,13 @@ struct Cli {
     #[arg(long, env = "CR_STEWARD_URL", default_value = "http://127.0.0.1:8484", global = true)]
     url: String,
 
-    /// Optional API bearer token
-    #[arg(long, env = "CR_STEWARD_API_TOKEN", global = true)]
+    /// API bearer token: the daemon requires it on /api, the client subcommands send it
+    #[arg(long, env = "CR_STEWARD_API_TOKEN", hide_env_values = true, global = true)]
     api_token: Option<String>,
+
+    /// File holding the API bearer token; --api-token wins when both are set
+    #[arg(long, env = "CR_STEWARD_API_TOKEN_FILE", global = true)]
+    api_token_file: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -54,21 +59,21 @@ struct DaemonArgs {
     github_app_id: Option<u64>,
     #[arg(long, env = "GITHUB_APP_PRIVATE_KEY_FILE")]
     github_private_key_file: Option<PathBuf>,
-    #[arg(long, env = "GITHUB_APP_PRIVATE_KEY")]
+    #[arg(long, env = "GITHUB_APP_PRIVATE_KEY", hide_env_values = true)]
     github_private_key_pem: Option<String>,
-    #[arg(long, env = "GITHUB_TOKEN")]
+    #[arg(long, env = "GITHUB_TOKEN", hide_env_values = true)]
     github_token: Option<String>,
-    #[arg(long, env = "CR_STEWARD_USER_TOKEN")]
+    #[arg(long, env = "CR_STEWARD_USER_TOKEN", hide_env_values = true)]
     github_user_token: Option<String>,
-    #[arg(long, env = "GITHUB_WEBHOOK_SECRET")]
+    #[arg(long, env = "GITHUB_WEBHOOK_SECRET", hide_env_values = true)]
     github_webhook_secret: Option<String>,
-    #[arg(long, env = "CR_STEWARD_NTFY_URL")]
+    #[arg(long, env = "CR_STEWARD_NTFY_URL", hide_env_values = true)]
     ntfy_url: Option<String>,
-    #[arg(long, env = "CR_STEWARD_NTFY_TOKEN")]
+    #[arg(long, env = "CR_STEWARD_NTFY_TOKEN", hide_env_values = true)]
     ntfy_token: Option<String>,
     #[arg(long, env = "CR_STEWARD_REVUE_URL")]
     revue_url: Option<String>,
-    #[arg(long, env = "CR_STEWARD_REVUE_TOKEN")]
+    #[arg(long, env = "CR_STEWARD_REVUE_TOKEN", hide_env_values = true)]
     revue_token: Option<String>,
     #[arg(long, env = "CR_STEWARD_TRUST_AUTHENTIK_HEADER", default_value_t = false)]
     trust_authentik_header: bool,
@@ -105,8 +110,30 @@ enum Commands {
     Findings {
         #[arg(long)]
         repo: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = PossibleValuesParser::new(FINDING_STATUSES))]
         status: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set a finding's triage status
+    Triage {
+        /// Finding id, as shown by `findings` and in the cr-findings issue
+        id: i64,
+        #[arg(value_parser = PossibleValuesParser::new(FINDING_STATUSES))]
+        status: String,
+    },
+    /// List tracked repositories, one owner/name per line
+    Repos {
+        /// Only repos with the pr-shepherd toggle on
+        #[arg(long)]
+        shepherd: bool,
+        /// Only repos with background proactive reviews on
+        #[arg(long)]
+        proactive: bool,
+        /// Only repos with at least one finding in this status
+        #[arg(long, value_name = "STATUS", value_parser = ["new", "real", "needs-martin"])]
+        with_findings: Option<String>,
+        /// Print the full JSON objects instead of names
         #[arg(long)]
         json: bool,
     },
@@ -132,129 +159,14 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<ExitCode> {
+    let api_token = resolve_api_token(cli.api_token, cli.api_token_file.as_deref())?;
+    let api = ApiClient::new(&cli.url, api_token.clone())?;
     match cli.command {
-        Commands::Daemon(args) => {
-            let DaemonArgs {
-                listen,
-                database_url,
-                web_dir,
-                mode,
-                poll_interval_secs,
-                owners,
-                github_app_id,
-                github_private_key_file,
-                github_private_key_pem,
-                github_token,
-                github_user_token,
-                github_webhook_secret,
-                ntfy_url,
-                ntfy_token,
-                revue_url,
-                revue_token,
-                trust_authentik_header,
-            } = *args;
-            let parsed_mode = Mode::parse(&mode)?;
-            let config = Config {
-                listen: listen.clone(),
-                database_url: database_url.clone(),
-                web_dir: web_dir.clone(),
-                owners,
-                mode: parsed_mode,
-                poll_interval_secs,
-                github_app_id,
-                github_private_key_path: github_private_key_file,
-                github_private_key_pem,
-                github_token,
-                github_user_token,
-                github_webhook_secret: github_webhook_secret.clone(),
-                api_token: cli.api_token.clone(),
-                ntfy_url: ntfy_url.clone(),
-                ntfy_token: ntfy_token.clone(),
-                revue_url: revue_url.clone(),
-                revue_token: revue_token.clone(),
-                ..Config::default()
-            };
-
-            let db = Db::connect(&database_url).await?;
-            db.set_mode(parsed_mode).await?;
-            let resolved_web = resolve_web_dir(config.web_dir.as_ref());
-            let ntfy = ntfy_url
-                .filter(|u| !u.trim().is_empty())
-                .map(|url| NtfyClient::new(url, ntfy_token))
-                .transpose()?;
-            let revue = revue_url
-                .filter(|u| !u.trim().is_empty())
-                .map(|url| RevueClient::new(url, revue_token))
-                .transpose()?;
-            info!(
-                listen = %config.listen,
-                mode = %config.mode.as_str(),
-                web_dir = ?resolved_web,
-                webhook_enabled = github_webhook_secret.as_deref().is_some_and(|s| !s.is_empty()),
-                ntfy_enabled = ntfy.is_some(),
-                revue_enabled = revue.is_some(),
-                "starting cr-steward daemon"
-            );
-
-            let mut poller = GitHubPoller::new(config.clone(), db.clone())?;
-            let interval = Duration::from_secs(config.poll_interval_secs.max(10));
-            tokio::spawn(async move {
-                loop {
-                    if let Err(err) = poller.poll_once().await {
-                        error!(error = %err, "poll loop error");
-                    }
-                    tokio::time::sleep(interval).await;
-                }
-            });
-
-            let mut actuator = GitHubActuator::new(config.clone())?;
-            let sched_db = db.clone();
-            let sched_ntfy = ntfy.clone();
-            let sched_revue = revue.clone();
-            tokio::spawn(async move {
-                let tick = Duration::from_secs(60);
-                let mut revue_offered: HashSet<i64> = HashSet::new();
-                loop {
-                    tokio::time::sleep(tick).await;
-                    if let Err(err) = run_scheduler_tick(
-                        &sched_db,
-                        &mut actuator,
-                        sched_ntfy.as_ref(),
-                        sched_revue.as_ref(),
-                        &mut revue_offered,
-                    )
-                    .await
-                    {
-                        error!(error = %err, "scheduler tick error");
-                    }
-                }
-            });
-
-            let state = AppState {
-                db,
-                api_token: cli.api_token,
-                trust_authentik_header,
-                webhook_secret: github_webhook_secret,
-                ntfy,
-                revue,
-            };
-            let router = build_router(state, resolved_web);
-            let listener = tokio::net::TcpListener::bind(&listen)
-                .await
-                .with_context(|| format!("failed to bind {listen}"))?;
-            axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
-            Ok(ExitCode::SUCCESS)
-        }
+        Commands::Daemon(args) => run_daemon(*args, api_token).await,
         Commands::Free { repo } => {
-            let client = reqwest::Client::new();
-            let endpoint = format!("{}/api/v1/budget/{repo}", cli.url.trim_end_matches('/'));
-            let mut req = client.get(&endpoint);
-            if let Some(tok) = &cli.api_token {
-                req = req.bearer_auth(tok);
-            }
-            let snap: BudgetSnapshot = req.send().await?.error_for_status()?.json().await?;
+            let snap: BudgetSnapshot = api
+                .get(&format!("/api/v1/budget/{}", repo_path(&repo)?), &[])
+                .await?;
             if snap.free {
                 println!(
                     "free ({}/{} remaining, confidence: {})",
@@ -277,16 +189,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Commands::Queue { repo } => {
-            let client = reqwest::Client::new();
-            let mut endpoint = format!("{}/api/v1/queue", cli.url.trim_end_matches('/'));
-            if let Some(r) = repo {
-                endpoint.push_str(&format!("?repo={r}"));
-            }
-            let mut req = client.get(&endpoint);
-            if let Some(tok) = &cli.api_token {
-                req = req.bearer_auth(tok);
-            }
-            let body: serde_json::Value = req.send().await?.error_for_status()?.json().await?;
+            let query: Vec<(&str, &str)> = repo.iter().map(|r| ("repo", r.as_str())).collect();
+            let body: serde_json::Value = api.get("/api/v1/queue", &query).await?;
             println!("{}", serde_json::to_string_pretty(&body)?);
             Ok(ExitCode::SUCCESS)
         }
@@ -296,51 +200,36 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             paths,
             full,
         } => {
-            let client = reqwest::Client::new();
-            let endpoint = format!("{}/api/v1/reviews", cli.url.trim_end_matches('/'));
-            let mut req = client.post(&endpoint).json(&serde_json::json!({
-                "repo": repo,
-                "pr": pr,
-                "paths": paths,
-                "full": full,
-            }));
-            if let Some(tok) = &cli.api_token {
-                req = req.bearer_auth(tok);
-            }
-            let body: serde_json::Value = req.send().await?.error_for_status()?.json().await?;
+            let body: serde_json::Value = api
+                .post(
+                    "/api/v1/reviews",
+                    &serde_json::json!({
+                        "repo": repo,
+                        "pr": pr,
+                        "paths": paths,
+                        "full": full,
+                    }),
+                )
+                .await?;
             println!("{}", serde_json::to_string_pretty(&body)?);
             Ok(ExitCode::SUCCESS)
         }
         Commands::Coverage { repo } => {
-            let client = reqwest::Client::new();
-            let endpoint = format!("{}/api/v1/coverage/{repo}", cli.url.trim_end_matches('/'));
-            let mut req = client.get(&endpoint);
-            if let Some(tok) = &cli.api_token {
-                req = req.bearer_auth(tok);
-            }
-            let body: serde_json::Value = req.send().await?.error_for_status()?.json().await?;
+            let body: serde_json::Value = api
+                .get(&format!("/api/v1/coverage/{}", repo_path(&repo)?), &[])
+                .await?;
             println!("{}", serde_json::to_string_pretty(&body)?);
             Ok(ExitCode::SUCCESS)
         }
         Commands::Findings { repo, status, json } => {
-            let client = reqwest::Client::new();
-            let mut endpoint = format!("{}/api/v1/findings", cli.url.trim_end_matches('/'));
-            let mut params = Vec::new();
-            if let Some(r) = repo {
-                params.push(format!("repo={r}"));
+            let mut query: Vec<(&str, &str)> = Vec::new();
+            if let Some(r) = &repo {
+                query.push(("repo", r));
             }
-            if let Some(s) = status {
-                params.push(format!("status={s}"));
+            if let Some(s) = &status {
+                query.push(("status", s));
             }
-            if !params.is_empty() {
-                endpoint.push('?');
-                endpoint.push_str(&params.join("&"));
-            }
-            let mut req = client.get(&endpoint);
-            if let Some(tok) = &cli.api_token {
-                req = req.bearer_auth(tok);
-            }
-            let body: serde_json::Value = req.send().await?.error_for_status()?.json().await?;
+            let body: serde_json::Value = api.get("/api/v1/findings", &query).await?;
             if json {
                 println!("{body}");
             } else {
@@ -348,7 +237,167 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Triage { id, status } => {
+            api.patch(
+                &format!("/api/v1/findings/{id}"),
+                &serde_json::json!({ "status": status }),
+            )
+            .await?;
+            println!("finding {id}: {status}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Repos {
+            shepherd,
+            proactive,
+            with_findings,
+            json,
+        } => {
+            let mut repos: Vec<RepoSummary> = api.get("/api/v1/repos", &[]).await?;
+            repos.retain(|r| {
+                (!shepherd || r.shepherd_enabled)
+                    && (!proactive || r.proactive_enabled)
+                    && match with_findings.as_deref() {
+                        Some("new") => r.findings.new > 0,
+                        Some("real") => r.findings.real > 0,
+                        Some("needs-martin") => r.findings.needs_martin > 0,
+                        _ => true,
+                    }
+            });
+            if json {
+                println!("{}", serde_json::to_string(&repos)?);
+            } else {
+                for r in &repos {
+                    println!("{}", r.repo);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+/// `owner/name` as the two path segments the API routes expect.
+fn repo_path(repo: &str) -> Result<&str> {
+    match repo.split_once('/') {
+        Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => {
+            Ok(repo)
+        }
+        _ => anyhow::bail!("repository must be owner/name, got {repo:?}"),
+    }
+}
+
+async fn run_daemon(args: DaemonArgs, api_token: Option<String>) -> Result<ExitCode> {
+    let DaemonArgs {
+        listen,
+        database_url,
+        web_dir,
+        mode,
+        poll_interval_secs,
+        owners,
+        github_app_id,
+        github_private_key_file,
+        github_private_key_pem,
+        github_token,
+        github_user_token,
+        github_webhook_secret,
+        ntfy_url,
+        ntfy_token,
+        revue_url,
+        revue_token,
+        trust_authentik_header,
+    } = args;
+    let parsed_mode = Mode::parse(&mode)?;
+    let config = Config {
+        listen: listen.clone(),
+        database_url: database_url.clone(),
+        web_dir: web_dir.clone(),
+        owners,
+        mode: parsed_mode,
+        poll_interval_secs,
+        github_app_id,
+        github_private_key_path: github_private_key_file,
+        github_private_key_pem,
+        github_token,
+        github_user_token,
+        github_webhook_secret: github_webhook_secret.clone(),
+        api_token: api_token.clone(),
+        ntfy_url: ntfy_url.clone(),
+        ntfy_token: ntfy_token.clone(),
+        revue_url: revue_url.clone(),
+        revue_token: revue_token.clone(),
+        ..Config::default()
+    };
+
+    let db = Db::connect(&database_url).await?;
+    db.set_mode(parsed_mode).await?;
+    let resolved_web = resolve_web_dir(config.web_dir.as_ref());
+    let ntfy = ntfy_url
+        .filter(|u| !u.trim().is_empty())
+        .map(|url| NtfyClient::new(url, ntfy_token))
+        .transpose()?;
+    let revue = revue_url
+        .filter(|u| !u.trim().is_empty())
+        .map(|url| RevueClient::new(url, revue_token))
+        .transpose()?;
+    info!(
+        listen = %config.listen,
+        mode = %config.mode.as_str(),
+        web_dir = ?resolved_web,
+        webhook_enabled = github_webhook_secret.as_deref().is_some_and(|s| !s.is_empty()),
+        ntfy_enabled = ntfy.is_some(),
+        revue_enabled = revue.is_some(),
+        "starting cr-steward daemon"
+    );
+
+    let mut poller = GitHubPoller::new(config.clone(), db.clone())?;
+    let interval = Duration::from_secs(config.poll_interval_secs.max(10));
+    tokio::spawn(async move {
+        loop {
+            if let Err(err) = poller.poll_once().await {
+                error!(error = %err, "poll loop error");
+            }
+            tokio::time::sleep(interval).await;
+        }
+    });
+
+    let mut actuator = GitHubActuator::new(config.clone())?;
+    let sched_db = db.clone();
+    let sched_ntfy = ntfy.clone();
+    let sched_revue = revue.clone();
+    tokio::spawn(async move {
+        let tick = Duration::from_secs(60);
+        let mut revue_offered: HashSet<i64> = HashSet::new();
+        loop {
+            tokio::time::sleep(tick).await;
+            if let Err(err) = run_scheduler_tick(
+                &sched_db,
+                &mut actuator,
+                sched_ntfy.as_ref(),
+                sched_revue.as_ref(),
+                &mut revue_offered,
+            )
+            .await
+            {
+                error!(error = %err, "scheduler tick error");
+            }
+        }
+    });
+
+    let state = AppState {
+        db,
+        api_token,
+        trust_authentik_header,
+        webhook_secret: github_webhook_secret,
+        ntfy,
+        revue,
+    };
+    let router = build_router(state, resolved_web);
+    let listener = tokio::net::TcpListener::bind(&listen)
+        .await
+        .with_context(|| format!("failed to bind {listen}"))?;
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn run_scheduler_tick(
@@ -439,22 +488,23 @@ async fn run_scheduler_tick(
                             continue;
                         }
                     };
-                    let mut cov_map: HashMap<_, _> = db
-                        .list_file_coverage(&full)
-                        .await?
-                        .into_iter()
-                        .map(|f| (f.path.clone(), f))
-                        .collect();
-                    apply_commit_changes(
-                        &mut cov_map,
+                    let live_blobs = match actuator
+                        .fetch_tree_blobs(&full, &repo.default_branch)
+                        .await
+                    {
+                        Ok(blobs) => blobs,
+                        Err(err) => {
+                            warn!(repo = %full, pr = pr_u64, error = %err, "failed to fetch default-branch blobs for proactive reconciliation; will retry");
+                            continue;
+                        }
+                    };
+                    db.apply_proactive_coverage(
+                        &full,
                         &reviewed_files,
-                        &CommitVerdict::Reviewed {
-                            by: "proactive".to_string(),
-                            commit_sha: run.head_sha.clone(),
-                        },
-                    );
-                    let upserts: Vec<_> = cov_map.into_values().collect();
-                    db.commit_coverage_batch(&full, &[], &upserts, None).await?;
+                        &run.head_sha,
+                        &live_blobs,
+                    )
+                    .await?;
 
                     if new_critical > 0
                         && let Some(client) = ntfy
@@ -756,6 +806,18 @@ async fn run_scheduler_tick(
     Ok(())
 }
 
+/// Resolves on SIGINT or SIGTERM, so a systemd stop still finishes in-flight requests.
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        Err(_) => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
 }
