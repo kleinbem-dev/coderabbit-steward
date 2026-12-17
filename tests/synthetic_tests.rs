@@ -9,6 +9,7 @@ fn selects_highest_priority_area_and_builds_delta_base_tree() {
         FileCoverageState {
             path: "README.md".into(),
             reviewed_blob: Some("blob_readme".into()),
+            current_blob: None,
             reviewed_commit: Some("c1".into()),
             by: Some("pr".into()),
             unreviewed_lines: 0,
@@ -18,6 +19,7 @@ fn selects_highest_priority_area_and_builds_delta_base_tree() {
         FileCoverageState {
             path: "src/auth.rs".into(),
             reviewed_blob: Some("blob_auth_old".into()),
+            current_blob: None,
             reviewed_commit: Some("c1".into()),
             by: Some("pr".into()),
             unreviewed_lines: 80,
@@ -27,6 +29,7 @@ fn selects_highest_priority_area_and_builds_delta_base_tree() {
         FileCoverageState {
             path: "src/new_mod.rs".into(),
             reviewed_blob: None,
+            current_blob: None,
             reviewed_commit: None,
             by: None,
             unreviewed_lines: 120,
@@ -36,6 +39,7 @@ fn selects_highest_priority_area_and_builds_delta_base_tree() {
         FileCoverageState {
             path: "docs/guide.md".into(),
             reviewed_blob: None,
+            current_blob: None,
             reviewed_commit: None,
             by: None,
             unreviewed_lines: 15,

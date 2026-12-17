@@ -296,3 +296,143 @@ async fn webhook_ignores_rerequested_and_requeues_rate_limited_triggered_pr() {
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].state, "waiting");
 }
+
+#[tokio::test]
+async fn completed_rate_limit_redelivery_does_not_reopen_done_pr() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("wh_redeliv.db").display()
+    );
+    let db = Db::connect(&db_url).await.unwrap();
+    let secret = "test-secret";
+
+    let router = build_router(
+        AppState {
+            db: db.clone(),
+            api_token: None,
+            trust_authentik_header: false,
+            webhook_secret: Some(secret.to_string()),
+            ntfy: None,
+            revue: None,
+        },
+        None,
+    );
+
+    let rl_body = serde_json::json!({
+        "action": "completed",
+        "repository": { "full_name": "kleinbem/nix-config" },
+        "check_run": {
+            "id": 3001,
+            "name": "CodeRabbit",
+            "status": "completed",
+            "conclusion": "neutral",
+            "started_at": "2026-11-24T01:00:00Z",
+            "completed_at": "2026-11-24T01:00:05Z",
+            "output": { "title": "Review rate limited" },
+            "app": { "slug": "coderabbitai" },
+            "pull_requests": [{ "number": 99 }]
+        }
+    })
+    .to_string();
+
+    // First delivery enqueues PR 99
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::post("/webhook")
+                .header("X-GitHub-Event", "check_run")
+                .header("X-GitHub-Delivery", "deliv-rl-99")
+                .header("X-Hub-Signature-256", sign(secret, rl_body.as_bytes()))
+                .body(Body::from(rl_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        db.list_active_queue("kleinbem/nix-config")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Mark PR 99 done after a successful review
+    db.complete_queue_for_pr("kleinbem/nix-config", 99, "done")
+        .await
+        .unwrap();
+    assert!(
+        db.list_active_queue("kleinbem/nix-config")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Redelivery of the completed rate-limit webhook must NOT reopen PR 99
+    let resp = router
+        .oneshot(
+            Request::post("/webhook")
+                .header("X-GitHub-Event", "check_run")
+                .header("X-GitHub-Delivery", "deliv-rl-99")
+                .header("X-Hub-Signature-256", sign(secret, rl_body.as_bytes()))
+                .body(Body::from(rl_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        db.list_active_queue("kleinbem/nix-config")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Pre-acquiring the per-delivery lock blocks a concurrent duplicate until completed.
+    let guard = db.acquire_delivery_lock("deliv-rl-100").await;
+    let rl_body_100 = serde_json::json!({
+        "action": "completed",
+        "repository": { "full_name": "kleinbem/nix-config" },
+        "check_run": {
+            "id": 3002,
+            "name": "CodeRabbit",
+            "status": "completed",
+            "conclusion": "neutral",
+            "started_at": "2026-11-24T02:00:00Z",
+            "completed_at": "2026-11-24T02:00:05Z",
+            "output": { "title": "Review rate limited" },
+            "app": { "slug": "coderabbitai" },
+            "pull_requests": [{ "number": 100 }]
+        }
+    })
+    .to_string();
+    db.begin_webhook_delivery("deliv-rl-100", "check_run", "kleinbem/nix-config")
+        .await
+        .unwrap();
+    let db_for_dup = db.clone();
+    let dup_task = tokio::spawn(async move {
+        coderabbit_steward::ingest::webhook::handle_webhook_event(
+            &db_for_dup,
+            None,
+            None,
+            "check_run",
+            Some("deliv-rl-100"),
+            rl_body_100.as_bytes(),
+        )
+        .await
+        .unwrap()
+    });
+    tokio::task::yield_now().await;
+    assert!(!dup_task.is_finished());
+    db.complete_webhook_delivery("deliv-rl-100").await.unwrap();
+    drop(guard);
+    let dup_outcome = dup_task.await.unwrap();
+    assert!(dup_outcome.ignored);
+    assert!(
+        db.list_active_queue("kleinbem/nix-config")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
