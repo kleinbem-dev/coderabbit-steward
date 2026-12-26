@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::coverage::{
     CommitFileChange, CommitVerdict, FileCoverageState, apply_commit_changes, is_excluded_path,
 };
-use crate::db::Db;
+use crate::db::{Db, PollObservation};
 use crate::parse::check_run::{CheckRunOutcome, parse_check_run};
 use crate::parse::comment::{BotMessage, parse_issue_comment};
 use crate::parse::review::parse_pr_review;
@@ -198,7 +198,12 @@ impl GitHubPoller {
         Ok(resp.token)
     }
 
-    async fn get_with_etag(&self, url: &str, token: &str) -> Result<Option<Value>> {
+    async fn get_with_etag(
+        &self,
+        url: &str,
+        token: &str,
+        pending: &mut Vec<(String, String)>,
+    ) -> Result<Option<Value>> {
         let mut req = self
             .client
             .get(url)
@@ -222,7 +227,7 @@ impl GitHubPoller {
             .map(ToString::to_string);
         let val: Value = resp.error_for_status()?.json().await?;
         if let Some(etag) = new_etag {
-            self.db.set_etag(url, &etag).await?;
+            pending.push((url.to_string(), etag));
         }
         Ok(Some(val))
     }
@@ -373,21 +378,12 @@ impl GitHubPoller {
             "{}/repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=10",
             self.config.github_api_base
         );
-        let Some(pulls_val) = self.get_with_etag(&pulls_url, token).await? else {
+        let mut pending_etags: Vec<(String, String)> = Vec::new();
+        let Some(pulls_val) = self.get_with_etag(&pulls_url, token, &mut pending_etags).await? else {
             return Ok(());
         };
-        enum PollLedgerEvent {
-            CheckRun {
-                outcome: CheckRunOutcome,
-                pr: u64,
-                check_run_id: u64,
-                author: String,
-            },
-            BotMessage(BotMessage),
-        }
-
         let pulls: Vec<GhPull> = serde_json::from_value(pulls_val)?;
-        let mut events: Vec<PollLedgerEvent> = Vec::new();
+        let mut items: Vec<PollObservation> = Vec::new();
 
         for pr in pulls {
             let author = pr
@@ -400,7 +396,7 @@ impl GitHubPoller {
                 "{}/repos/{repo}/commits/{}/check-runs?per_page=50",
                 self.config.github_api_base, pr.head.sha
             );
-            if let Some(val) = self.get_with_etag(&checks_url, token).await?
+            if let Some(val) = self.get_with_etag(&checks_url, token, &mut pending_etags).await?
                 && let Ok(resp) = serde_json::from_value::<GhCheckRunsResp>(val)
             {
                 for cr in resp.check_runs {
@@ -409,28 +405,12 @@ impl GitHubPoller {
                     };
                     let raw = serde_json::to_string(&cr)?;
                     if let Some(outcome) = parse_check_run(&raw) {
-                        let cr_is_completed =
-                            cr.get("status").and_then(Value::as_str) == Some("completed");
+                        let is_completed = cr.get("status").and_then(Value::as_str) == Some("completed");
                         let outcome_json = serde_json::to_string(&outcome)?;
-                        let inserted = self
-                            .db
-                            .record_check_run_observation(
-                                repo,
-                                id,
-                                Some(pr.number as i64),
-                                &raw,
-                                &outcome_json,
-                                cr_is_completed,
-                            )
-                            .await?;
-                        if inserted {
-                            events.push(PollLedgerEvent::CheckRun {
-                                outcome,
-                                pr: pr.number,
-                                check_run_id: id as u64,
-                                author: author.to_string(),
-                            });
-                        }
+                        items.push(PollObservation::CheckRun {
+                            github_id: id, pr: pr.number, payload: raw, outcome, outcome_json,
+                            is_completed, author: author.to_string(),
+                        });
                     }
                 }
             }
@@ -439,7 +419,7 @@ impl GitHubPoller {
                 "{}/repos/{repo}/issues/{}/comments?per_page=100",
                 self.config.github_api_base, pr.number
             );
-            if let Some(val) = self.get_with_etag(&comments_url, token).await?
+            if let Some(val) = self.get_with_etag(&comments_url, token, &mut pending_etags).await?
                 && let Some(arr) = val.as_array()
             {
                 for c in arr {
@@ -448,29 +428,13 @@ impl GitHubPoller {
                     };
                     let raw = serde_json::to_string(c)?;
                     if let Some(msg) = parse_issue_comment(&raw) {
-                        let outcome_label = serde_json::to_string(&msg).ok();
-                        let inserted = self
-                            .db
-                            .record_observation(
-                                repo,
-                                "comment",
-                                id,
-                                Some(pr.number as i64),
-                                &raw,
-                                outcome_label.as_deref(),
-                            )
-                            .await?;
-                        if inserted {
-                            if matches!(msg, BotMessage::Unrecognised { .. }) {
-                                warn!(
-                                    repo,
-                                    pr = pr.number,
-                                    comment_id = id,
-                                    "unrecognised CodeRabbit comment"
-                                );
-                            }
-                            events.push(PollLedgerEvent::BotMessage(msg));
+                        if matches!(msg, BotMessage::Unrecognised { .. }) {
+                            warn!(repo, pr = pr.number, comment_id = id, "unrecognised CodeRabbit comment");
                         }
+                        let outcome_json = serde_json::to_string(&msg).ok();
+                        items.push(PollObservation::BotMessage {
+                            kind: "comment", github_id: id, pr: pr.number, payload: raw, msg, outcome_json,
+                        });
                     }
                 }
             }
@@ -479,7 +443,7 @@ impl GitHubPoller {
                 "{}/repos/{repo}/pulls/{}/reviews?per_page=50",
                 self.config.github_api_base, pr.number
             );
-            if let Some(val) = self.get_with_etag(&reviews_url, token).await?
+            if let Some(val) = self.get_with_etag(&reviews_url, token, &mut pending_etags).await?
                 && let Some(arr) = val.as_array()
             {
                 for r in arr {
@@ -488,54 +452,21 @@ impl GitHubPoller {
                     };
                     let raw = serde_json::to_string(r)?;
                     if let Some(msg) = parse_pr_review(&raw) {
-                        let outcome_label = serde_json::to_string(&msg).ok();
-                        let inserted = self
-                            .db
-                            .record_observation(
-                                repo,
-                                "review",
-                                id,
-                                Some(pr.number as i64),
-                                &raw,
-                                outcome_label.as_deref(),
-                            )
-                            .await?;
-                        if inserted {
-                            events.push(PollLedgerEvent::BotMessage(msg));
-                        }
+                        let outcome_json = serde_json::to_string(&msg).ok();
+                        items.push(PollObservation::BotMessage {
+                            kind: "review", github_id: id, pr: pr.number, payload: raw, msg, outcome_json,
+                        });
                     }
                 }
             }
         }
 
-        if !events.is_empty() {
-            info!(repo, "updated budget ledger from GitHub observations");
-            let now = Timestamp::now();
-            self.db
-                .update_budget_ledger(repo, now, |ledger| {
-                    for ev in &events {
-                        match ev {
-                            PollLedgerEvent::CheckRun {
-                                outcome,
-                                pr,
-                                check_run_id,
-                                author,
-                            } => {
-                                ledger.apply_check_run(
-                                    outcome,
-                                    Some(*pr),
-                                    Some(*check_run_id),
-                                    author,
-                                    "observed_pr",
-                                );
-                            }
-                            PollLedgerEvent::BotMessage(msg) => {
-                                ledger.apply_bot_message(msg);
-                            }
-                        }
-                    }
-                })
-                .await?;
+        let applied = self.db.commit_poll_observations_and_ledger(repo, Timestamp::now(), &items).await?;
+        if applied > 0 {
+            info!(repo, applied, "updated budget ledger from GitHub observations");
+        }
+        for (url, etag) in pending_etags {
+            self.db.set_etag(&url, &etag).await?;
         }
         Ok(())
     }
