@@ -25,7 +25,7 @@ Then, in a second terminal:
 ./result/bin/cr-steward free kleinbem/nix-config   # exit 0 = free, 1 = rate-limited, 2 = error
 ```
 
-Without GitHub credentials the daemon serves the API and dashboard but polls nothing. Give it a GitHub App (`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_FILE`) or a token (`GITHUB_TOKEN`) to fill the budget and coverage.
+Without GitHub credentials the daemon serves the API and dashboard but polls nothing. Give it a GitHub App (`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_FILE`) or a token (`GITHUB_TOKEN`) to fill the budget and coverage. Until a GitHub observation is recorded, `free` reports the default budget with `confidence: inferred`.
 
 ### Modes
 
@@ -77,14 +77,14 @@ cr-steward repos [--shepherd] [--proactive] [--with-findings real] [--json]
 
 | Endpoint | |
 |---|---|
-| `GET /budget`, `GET /budget/{owner}/{repo}` | Budget for all repos (with queue, coverage and findings totals) or one. |
-| `GET /repos` | Tracked repos with their toggles and open-finding counts. Cheap; use it to pick repos. |
-| `GET /repo/{owner}/{repo}`, `PATCH` | Detail view; `PATCH` sets `proactive_enabled` and `shepherd_enabled`. |
-| `POST /reviews` | Queue a review: `{"repo", "pr"}`, `{"repo", "paths"}` or `{"repo", "full": true}`. |
-| `GET /queue`, `DELETE /queue/{id}`, `DELETE /repo/{owner}/{repo}/queue` | Read and clear the queue. |
-| `GET /coverage/{owner}/{repo}`, `POST /coverage/{owner}/{repo}/revue` | Coverage summary; revue reports what it reviewed. |
-| `GET /findings?repo=&status=`, `PATCH /findings/{id}` | List findings; set a status. |
-| `GET /settings`, `PATCH /settings` | Mode, daily caps, quiet minutes. |
+| `GET /api/v1/budget`, `GET /api/v1/budget/{owner}/{repo}` | Budget for all repos (with queue, coverage and findings totals) or one. |
+| `GET /api/v1/repos` | Tracked repos with their toggles and open-finding counts. Cheap; use it to pick repos. |
+| `GET /api/v1/repo/{owner}/{repo}`, `PATCH /api/v1/repo/{owner}/{repo}` | Detail view; `PATCH` sets `proactive_enabled` and `shepherd_enabled`. |
+| `POST /api/v1/reviews` | Queue a review: `{"repo", "pr"}`, `{"repo", "paths"}` or `{"repo", "full": true}`. |
+| `GET /api/v1/queue`, `DELETE /api/v1/queue/{id}`, `DELETE /api/v1/repo/{owner}/{repo}/queue` | Read and clear the queue. |
+| `GET /api/v1/coverage/{owner}/{repo}`, `POST /api/v1/coverage/{owner}/{repo}/revue` | Coverage summary; revue reports what it reviewed. |
+| `GET /api/v1/findings?repo=&status=`, `PATCH /api/v1/findings/{id}` | List findings; set a status. |
+| `GET /api/v1/settings`, `PATCH /api/v1/settings` | Mode, daily caps, quiet minutes. |
 
 ## NixOS
 
@@ -93,7 +93,8 @@ The flake has `packages.default`, `overlays.default` and `nixosModules.default` 
 ## Development
 
 ```bash
-just check       # clippy, Rust tests, svelte-check
+cd web && npm ci   # once per fresh checkout, before web-check / web-build
+just check         # clippy, Rust tests, svelte-check
 just test
 just web-build
 ```

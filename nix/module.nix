@@ -3,6 +3,7 @@
   lib,
   pkgs,
   options,
+  utils,
   ...
 }:
 
@@ -64,7 +65,7 @@ in
           wantedBy = [ "multi-user.target" ];
 
           serviceConfig = {
-            ExecStart = lib.escapeShellArgs [
+            ExecStart = utils.escapeSystemdExecArgs [
               (lib.getExe cfg.package)
               "daemon"
               "--listen"
