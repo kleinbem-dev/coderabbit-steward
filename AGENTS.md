@@ -12,7 +12,8 @@ settings and the API; update it with every user-visible change.
 | `src/ingest/` | `webhook.rs` and `poll.rs`: two paths to the same observations. |
 | `src/actuator/` | Everything that writes: GitHub, ntfy, revue. |
 | `src/api.rs`, `src/client.rs` | HTTP API and the client the CLI subcommands use. |
-| `src/db.rs`, `migrations/` | SQLite through sqlx. |
+| `src/db/`, `migrations/` | SQLite through sqlx (`types.rs`, `repos.rs`, `ledger.rs`, `queue.rs`, `findings.rs`). |
+| `docs/` | Architecture map, runtime boundaries, and navigation guide (`docs/architecture.md`). |
 | `web/` | Dashboard (Svelte 5, `@kleinbem/web-config`), served by the daemon from `share/`. |
 | `nix/` | `package.nix` and the NixOS module. The fleet's container is in `nix-presets`. |
 | `tests/fixtures/cases/` | Recorded GitHub payloads replayed by `cases_replay.rs`. |
