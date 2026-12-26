@@ -132,6 +132,7 @@ async fn handle_check_run(
         .and_then(|p| p.get("number"))
         .and_then(Value::as_i64);
 
+    let cr_is_completed = cr.get("status").and_then(Value::as_str) == Some("completed");
     let outcome_json = serde_json::to_string(&outcome)?;
     db.record_check_run_observation(
         repo,
@@ -139,7 +140,7 @@ async fn handle_check_run(
         pr_number,
         &cr_json,
         &outcome_json,
-        matches!(outcome, CheckRunOutcome::InProgress { .. }),
+        cr_is_completed,
     )
     .await?;
 

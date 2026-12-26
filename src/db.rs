@@ -54,6 +54,7 @@ pub struct BudgetStateRow {
     pub confidence: String,
     pub fleet_cooldown_until: Option<String>,
     pub throttle_observed_at: Option<String>,
+    pub deadline_observed_at: Option<String>,
     pub updated_at: String,
 }
 
@@ -334,8 +335,10 @@ impl Db {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Record a check_run observation, allowing a previously recorded `in_progress` check_run
-    /// to transition once to a completed outcome so polling can recover missed completion webhooks.
+    /// Record a check_run observation, allowing a previously recorded non-terminal (`queued` or
+    /// `in_progress`) check_run to transition forward to `in_progress` or a completed outcome so
+    /// polling can recover missed completion webhooks without delayed queued payloads overwriting
+    /// `in_progress`.
     pub async fn record_check_run_observation(
         &self,
         repo: &str,
@@ -343,7 +346,7 @@ impl Db {
         pr_number: Option<i64>,
         payload: &str,
         outcome_json: &str,
-        is_in_progress: bool,
+        is_completed: bool,
     ) -> Result<bool> {
         let now = now_rfc3339();
         let res = sqlx::query(
@@ -361,9 +364,6 @@ impl Db {
         if res.rows_affected() > 0 {
             return Ok(true);
         }
-        if is_in_progress {
-            return Ok(false);
-        }
         let existing: Option<(Option<String>,)> = sqlx::query_as(
             "SELECT parse_outcome FROM observations WHERE repo = ?1 AND kind = 'check_run' AND github_id = ?2",
         )
@@ -371,16 +371,27 @@ impl Db {
         .bind(github_id)
         .fetch_optional(&self.pool)
         .await?;
-        let was_in_progress = existing
+        let prev = existing
             .and_then(|(po,)| po)
-            .and_then(|s| serde_json::from_str::<crate::parse::check_run::CheckRunOutcome>(&s).ok())
-            .is_some_and(|o| {
-                matches!(
-                    o,
-                    crate::parse::check_run::CheckRunOutcome::InProgress { .. }
+            .and_then(|s| serde_json::from_str::<crate::parse::check_run::CheckRunOutcome>(&s).ok());
+        let incoming =
+            serde_json::from_str::<crate::parse::check_run::CheckRunOutcome>(outcome_json).ok();
+        let can_promote = if is_completed {
+            matches!(
+                prev,
+                Some(
+                    crate::parse::check_run::CheckRunOutcome::Queued
+                        | crate::parse::check_run::CheckRunOutcome::InProgress { .. }
                 )
-            });
-        if !was_in_progress {
+            )
+        } else {
+            matches!(prev, Some(crate::parse::check_run::CheckRunOutcome::Queued))
+                && matches!(
+                    incoming,
+                    Some(crate::parse::check_run::CheckRunOutcome::InProgress { .. })
+                )
+        };
+        if !can_promote {
             return Ok(false);
         }
         let updated = sqlx::query(
@@ -460,7 +471,7 @@ impl Db {
 
     pub async fn load_budget_ledger(&self, repo: &str) -> Result<BudgetLedger> {
         let state = sqlx::query_as::<_, BudgetStateRow>(
-            "SELECT repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, throttle_observed_at, updated_at
+            "SELECT repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, throttle_observed_at, deadline_observed_at, updated_at
              FROM budget_state WHERE repo = ?1",
         )
         .bind(repo)
@@ -481,6 +492,10 @@ impl Db {
                 .and_then(|v| v.parse().ok());
             ledger.throttle_observed_at = s
                 .throttle_observed_at
+                .as_deref()
+                .and_then(|v| v.parse().ok());
+            ledger.deadline_observed_at = s
+                .deadline_observed_at
                 .as_deref()
                 .and_then(|v| v.parse().ok());
             ledger.confidence = Confidence::parse(&s.confidence);
@@ -573,8 +588,8 @@ impl Db {
         let refill_samples_json = serde_json::to_string(&ledger.refill_samples)?;
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO budget_state (repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, throttle_observed_at, updated_at)
-             VALUES (?1, 'pooled', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO budget_state (repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, throttle_observed_at, deadline_observed_at, updated_at)
+             VALUES (?1, 'pooled', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(repo) DO UPDATE SET
                limit_per_hour = excluded.limit_per_hour,
                refill_minutes = excluded.refill_minutes,
@@ -584,6 +599,7 @@ impl Db {
                confidence = excluded.confidence,
                fleet_cooldown_until = excluded.fleet_cooldown_until,
                throttle_observed_at = excluded.throttle_observed_at,
+               deadline_observed_at = excluded.deadline_observed_at,
                updated_at = excluded.updated_at",
         )
         .bind(repo)
@@ -595,6 +611,7 @@ impl Db {
         .bind(snap.confidence.as_str())
         .bind(ledger.fleet_cooldown_until.map(|t| t.to_string()))
         .bind(ledger.throttle_observed_at.map(|t| t.to_string()))
+        .bind(ledger.deadline_observed_at.map(|t| t.to_string()))
         .bind(&now_str)
         .execute(&mut *tx)
         .await?;
@@ -674,7 +691,7 @@ impl Db {
 
     pub async fn list_budget_states(&self) -> Result<Vec<BudgetStateRow>> {
         let rows = sqlx::query_as::<_, BudgetStateRow>(
-            "SELECT repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, throttle_observed_at, updated_at
+            "SELECT repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, throttle_observed_at, deadline_observed_at, updated_at
              FROM budget_state ORDER BY repo",
         )
         .fetch_all(&self.pool)
@@ -684,7 +701,7 @@ impl Db {
 
     pub async fn get_budget_state(&self, repo: &str) -> Result<Option<BudgetStateRow>> {
         let row = sqlx::query_as::<_, BudgetStateRow>(
-            "SELECT repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, throttle_observed_at, updated_at
+            "SELECT repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, throttle_observed_at, deadline_observed_at, updated_at
              FROM budget_state WHERE repo = ?1",
         )
         .bind(repo)

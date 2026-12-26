@@ -75,6 +75,7 @@ pub struct BudgetLedger {
     pub next_free_at: Option<Timestamp>,
     pub fleet_cooldown_until: Option<Timestamp>,
     pub throttle_observed_at: Option<Timestamp>,
+    pub deadline_observed_at: Option<Timestamp>,
     pub confidence: Confidence,
     pub last_observed_at: Option<Timestamp>,
     pub unrecognised_alert: bool,
@@ -90,6 +91,7 @@ impl Default for BudgetLedger {
             next_free_at: None,
             fleet_cooldown_until: None,
             throttle_observed_at: None,
+            deadline_observed_at: None,
             confidence: Confidence::Inferred,
             last_observed_at: None,
             unrecognised_alert: false,
@@ -172,7 +174,8 @@ impl BudgetLedger {
                     );
                 }
             }
-            CheckRunOutcome::SkippedLabel { .. }
+            CheckRunOutcome::Queued
+            | CheckRunOutcome::SkippedLabel { .. }
             | CheckRunOutcome::SkippedIncremental { .. }
             | CheckRunOutcome::SkippedBotAuthor { .. }
             | CheckRunOutcome::SkippedOther { .. } => {}
@@ -193,12 +196,14 @@ impl BudgetLedger {
                 at,
                 minutes_until_free,
             } => {
-                if self.throttle_observed_at.is_some_and(|prev| *at < prev) {
+                if self.deadline_observed_at.is_some_and(|prev| *at < prev) {
                     return;
                 }
                 let next_free = *at + SignedDuration::from_mins(i64::from(*minutes_until_free));
                 self.next_free_at = Some(next_free);
-                self.throttle_observed_at = Some(*at);
+                self.deadline_observed_at = Some(*at);
+                self.throttle_observed_at =
+                    Some(self.throttle_observed_at.map_or(*at, |p| p.max(*at)));
                 self.confidence = Confidence::Observed;
                 self.last_observed_at = Some(self.last_observed_at.map_or(*at, |p| p.max(*at)));
 
@@ -220,12 +225,15 @@ impl BudgetLedger {
                 }
             }
             BotMessage::ProbeAvailableNow { at } => {
-                if self.throttle_observed_at.is_some_and(|prev| *at < prev) {
+                if self.throttle_observed_at.is_some_and(|prev| *at < prev)
+                    || self.deadline_observed_at.is_some_and(|prev| *at < prev)
+                {
                     return;
                 }
                 self.next_free_at = None;
                 self.fleet_cooldown_until = None;
                 self.throttle_observed_at = Some(*at);
+                self.deadline_observed_at = Some(*at);
                 self.confidence = Confidence::Observed;
                 self.last_observed_at = Some(self.last_observed_at.map_or(*at, |p| p.max(*at)));
             }
@@ -240,20 +248,27 @@ impl BudgetLedger {
                 }
                 self.confidence = Confidence::Observed;
                 self.last_observed_at = Some(self.last_observed_at.map_or(*at, |p| p.max(*at)));
-                if *remaining_after == Some(0)
+                if let Some(rem) = *remaining_after
                     && self.throttle_observed_at.is_none_or(|prev| *at >= prev)
                 {
-                    self.throttle_observed_at = Some(*at);
-                    if self.next_free_at.is_none_or(|t| t <= *at) {
-                        let refill = SignedDuration::from_mins(i64::from(self.refill_minutes));
-                        let spend_deadline = self
-                            .spends
-                            .iter()
-                            .filter(|s| s.state == SpendState::Confirmed && s.at <= *at)
-                            .map(|s| s.at + refill)
-                            .max()
-                            .filter(|deadline| *deadline > *at);
-                        self.next_free_at = Some(spend_deadline.unwrap_or(*at + refill));
+                    if rem == 0 {
+                        self.throttle_observed_at = Some(*at);
+                        if self.next_free_at.is_none_or(|t| t <= *at) {
+                            let refill = SignedDuration::from_mins(i64::from(self.refill_minutes));
+                            let spend_deadline = self
+                                .spends
+                                .iter()
+                                .filter(|s| s.state == SpendState::Confirmed && s.at <= *at)
+                                .map(|s| s.at + refill)
+                                .max()
+                                .filter(|deadline| *deadline > *at);
+                            self.next_free_at = Some(spend_deadline.unwrap_or(*at + refill));
+                        }
+                    } else if self.deadline_observed_at.is_none_or(|prev| *at >= prev) {
+                        self.throttle_observed_at = Some(*at);
+                        self.deadline_observed_at = Some(*at);
+                        self.next_free_at = None;
+                        self.fleet_cooldown_until = None;
                     }
                 }
             }
@@ -310,8 +325,8 @@ impl BudgetLedger {
                         s.at + SignedDuration::from_mins(i64::from(self.refill_minutes.min(15)))
                     }
                 })
+                .filter(|t| *t > now)
                 .min()
-            && t > now
         {
             effective_next_free = Some(t);
         }

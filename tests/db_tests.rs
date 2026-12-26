@@ -342,11 +342,18 @@ async fn check_run_observation_transitions_once_from_in_progress_to_completed() 
             Some(10),
             "{}",
             r#"{"in_progress":{"started_at":"2026-11-22T10:00:00Z"}}"#,
-            true,
+            false,
         )
         .await
         .unwrap();
     assert!(first);
+
+    // Delayed queued payload must NOT replace InProgress.
+    let delayed_queued = db
+        .record_check_run_observation(repo, 555, Some(10), "{}", r#""queued""#, false)
+        .await
+        .unwrap();
+    assert!(!delayed_queued);
 
     // Poller sees completed outcome: must transition and return true once.
     let second = db
@@ -356,7 +363,7 @@ async fn check_run_observation_transitions_once_from_in_progress_to_completed() 
             Some(10),
             "{}",
             r#"{"reviewed":{"started_at":"2026-11-22T10:00:00Z","completed_at":"2026-11-22T10:02:00Z"}}"#,
-            false,
+            true,
         )
         .await
         .unwrap();
@@ -370,7 +377,7 @@ async fn check_run_observation_transitions_once_from_in_progress_to_completed() 
             Some(10),
             "{}",
             r#"{"reviewed":{"started_at":"2026-11-22T10:00:00Z","completed_at":"2026-11-22T10:02:00Z"}}"#,
-            false,
+            true,
         )
         .await
         .unwrap();

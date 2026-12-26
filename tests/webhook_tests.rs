@@ -411,7 +411,7 @@ async fn completed_rate_limit_redelivery_does_not_reopen_done_pr() {
         .await
         .unwrap();
     let db_for_dup = db.clone();
-    let dup_task = tokio::spawn(async move {
+    let mut dup_task = tokio::spawn(async move {
         coderabbit_steward::ingest::webhook::handle_webhook_event(
             &db_for_dup,
             None,
@@ -423,8 +423,12 @@ async fn completed_rate_limit_redelivery_does_not_reopen_done_pr() {
         .await
         .unwrap()
     });
-    tokio::task::yield_now().await;
-    assert!(!dup_task.is_finished());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut dup_task)
+            .await
+            .is_err(),
+        "duplicate delivery must remain blocked on the per-delivery lock while started"
+    );
     db.complete_webhook_delivery("deliv-rl-100").await.unwrap();
     drop(guard);
     let dup_outcome = dup_task.await.unwrap();
