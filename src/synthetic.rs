@@ -42,6 +42,9 @@ pub fn select_proactive_batch(
         if f.unreviewed_lines == 0 && f.reviewed_commit.is_some() {
             continue;
         }
+        if f.reviewed_blob.is_some() && f.reviewed_blob == f.current_blob {
+            continue;
+        }
         let area = area_for_path(&f.path);
         let score = priority_score(f, now);
         by_area.entry(area).or_default().push((score, f.clone()));
