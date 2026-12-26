@@ -378,14 +378,16 @@ impl GitHubPoller {
             "{}/repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=10",
             self.config.github_api_base
         );
-        let mut pending_etags: Vec<(String, String)> = Vec::new();
-        let Some(pulls_val) = self.get_with_etag(&pulls_url, token, &mut pending_etags).await? else {
+        let mut pulls_etags: Vec<(String, String)> = Vec::new();
+        let Some(pulls_val) = self.get_with_etag(&pulls_url, token, &mut pulls_etags).await? else {
             return Ok(());
         };
         let pulls: Vec<GhPull> = serde_json::from_value(pulls_val)?;
-        let mut items: Vec<PollObservation> = Vec::new();
+        let mut total_applied = 0usize;
 
         for pr in pulls {
+            let mut pr_etags: Vec<(String, String)> = Vec::new();
+            let mut items: Vec<PollObservation> = Vec::new();
             let author = pr
                 .user
                 .as_ref()
@@ -396,7 +398,7 @@ impl GitHubPoller {
                 "{}/repos/{repo}/commits/{}/check-runs?per_page=50",
                 self.config.github_api_base, pr.head.sha
             );
-            if let Some(val) = self.get_with_etag(&checks_url, token, &mut pending_etags).await?
+            if let Some(val) = self.get_with_etag(&checks_url, token, &mut pr_etags).await?
                 && let Ok(resp) = serde_json::from_value::<GhCheckRunsResp>(val)
             {
                 for cr in resp.check_runs {
@@ -419,7 +421,7 @@ impl GitHubPoller {
                 "{}/repos/{repo}/issues/{}/comments?per_page=100",
                 self.config.github_api_base, pr.number
             );
-            if let Some(val) = self.get_with_etag(&comments_url, token, &mut pending_etags).await?
+            if let Some(val) = self.get_with_etag(&comments_url, token, &mut pr_etags).await?
                 && let Some(arr) = val.as_array()
             {
                 for c in arr {
@@ -443,7 +445,7 @@ impl GitHubPoller {
                 "{}/repos/{repo}/pulls/{}/reviews?per_page=50",
                 self.config.github_api_base, pr.number
             );
-            if let Some(val) = self.get_with_etag(&reviews_url, token, &mut pending_etags).await?
+            if let Some(val) = self.get_with_etag(&reviews_url, token, &mut pr_etags).await?
                 && let Some(arr) = val.as_array()
             {
                 for r in arr {
@@ -459,13 +461,17 @@ impl GitHubPoller {
                     }
                 }
             }
+
+            total_applied += self.db.commit_poll_observations_and_ledger(repo, Timestamp::now(), &items).await?;
+            for (url, etag) in pr_etags {
+                self.db.set_etag(&url, &etag).await?;
+            }
         }
 
-        let applied = self.db.commit_poll_observations_and_ledger(repo, Timestamp::now(), &items).await?;
-        if applied > 0 {
-            info!(repo, applied, "updated budget ledger from GitHub observations");
+        if total_applied > 0 {
+            info!(repo, applied = total_applied, "updated budget ledger from GitHub observations");
         }
-        for (url, etag) in pending_etags {
+        for (url, etag) in pulls_etags {
             self.db.set_etag(&url, &etag).await?;
         }
         Ok(())
