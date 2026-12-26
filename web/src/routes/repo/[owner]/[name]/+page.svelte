@@ -5,29 +5,36 @@
 
 	let detail = $state<RepoDetail | null>(null);
 	let error = $state<string | null>(null);
-	let prInput = $state('');
+	let prInput = $state<number | string>('');
 	let prBusy = $state(false);
 	let fullBusy = $state(false);
 	let proactiveBusy = $state(false);
 	let shepherdBusy = $state(false);
 	let queueBusy = $state(false);
 	let actionMsg = $state<string | null>(null);
+	let loadSeq = 0;
 
 	const owner = $derived(page.params.owner);
 	const name = $derived(page.params.name);
 
 	async function load() {
+		const seq = ++loadSeq;
 		try {
-			detail = await apiFetch<RepoDetail>(`/api/v1/repo/${owner}/${name}`);
+			const data = await apiFetch<RepoDetail>(`/api/v1/repo/${owner}/${name}`);
+			if (seq !== loadSeq) return;
+			detail = data;
 			error = null;
 		} catch (e) {
+			if (seq !== loadSeq) return;
 			error = e instanceof Error ? e.message : String(e);
 		}
 	}
 
 	async function queuePr() {
 		if (prBusy) return;
-		const pr = Number(prInput.trim());
+		const raw = String(prInput ?? '').trim();
+		if (!raw) return;
+		const pr = Number(raw);
 		if (!Number.isSafeInteger(pr) || pr <= 0) return;
 		prBusy = true;
 		actionMsg = null;
@@ -274,7 +281,7 @@
 									<td class="px-4 py-2 text-right">
 										<button
 											class="px-2 py-0.5 text-xs rounded border border-[var(--border)] text-red-500 hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-											disabled={queueBusy}
+											disabled={queueBusy || q.state !== 'waiting'}
 											onclick={() => deleteQueueItem(q.id)}
 										>
 											Delete

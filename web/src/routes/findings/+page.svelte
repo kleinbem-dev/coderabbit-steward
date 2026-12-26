@@ -1,28 +1,45 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { apiFetch, type FindingRow } from '#lib';
 
 	let findings = $state<FindingRow[]>([]);
 	let statusFilter = $state('');
 	let error = $state<string | null>(null);
+	let actionError = $state<string | null>(null);
+	const pendingIds = new SvelteSet<number>();
+	let loadSeq = 0;
 
 	async function load() {
+		const seq = ++loadSeq;
 		try {
 			const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : '';
-			findings = await apiFetch<FindingRow[]>(`/api/v1/findings${qs}`);
+			const data = await apiFetch<FindingRow[]>(`/api/v1/findings${qs}`);
+			if (seq !== loadSeq) return;
+			findings = data;
 			error = null;
 		} catch (e) {
+			if (seq !== loadSeq) return;
 			error = e instanceof Error ? e.message : String(e);
 		}
 	}
 
 	async function setStatus(id: number, status: string) {
-		await apiFetch(`/api/v1/findings/${id}`, {
-			method: 'PATCH',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ status })
-		});
-		await load();
+		if (pendingIds.has(id)) return;
+		pendingIds.add(id);
+		actionError = null;
+		try {
+			await apiFetch(`/api/v1/findings/${id}`, {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ status })
+			});
+			await load();
+		} catch (e) {
+			actionError = e instanceof Error ? e.message : String(e);
+		} finally {
+			pendingIds.delete(id);
+		}
 	}
 
 	onMount(load);
@@ -41,6 +58,10 @@
 		</select>
 	</div>
 
+	{#if actionError}
+		<p class="text-sm text-red-500">{actionError}</p>
+	{/if}
+
 	{#if error}
 		<p class="text-sm text-red-500">{error}</p>
 	{:else if findings.length === 0}
@@ -55,8 +76,20 @@
 					</div>
 					<div class="flex items-center gap-2 text-xs">
 						<span class="px-2 py-0.5 rounded border border-[var(--border)]">{f.status}</span>
-						<button class="px-2 py-0.5 rounded border border-[var(--border)]" onclick={() => setStatus(f.id, 'real')}>real</button>
-						<button class="px-2 py-0.5 rounded border border-[var(--border)]" onclick={() => setStatus(f.id, 'false')}>false</button>
+						<button
+							class="px-2 py-0.5 rounded border border-[var(--border)] disabled:opacity-50"
+							disabled={pendingIds.has(f.id)}
+							onclick={() => setStatus(f.id, 'real')}
+						>
+							real
+						</button>
+						<button
+							class="px-2 py-0.5 rounded border border-[var(--border)] disabled:opacity-50"
+							disabled={pendingIds.has(f.id)}
+							onclick={() => setStatus(f.id, 'false')}
+						>
+							false
+						</button>
 					</div>
 				</div>
 			{/each}
