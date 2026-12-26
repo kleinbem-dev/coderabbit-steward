@@ -1276,16 +1276,27 @@ impl Db {
     }
 
     /// Serialised read-modify-write for completed proactive reviews against the live default-branch
-    /// tree blobs.
+    /// tree blobs. Returns `Ok(false)` without writing if `scan_cursor` advanced while the tree
+    /// fetch was in flight, signalling the caller to fetch a fresh tree and retry.
     pub async fn apply_proactive_coverage(
         &self,
         repo: &str,
         reviewed_files: &[CommitFileChange],
         commit_sha: &str,
         live_blobs: &HashMap<String, String>,
-    ) -> Result<()> {
+        expected_cursor: Option<&str>,
+    ) -> Result<bool> {
         let _guard = self.coverage_lock.lock().await;
         let mut tx = self.pool.begin().await?;
+
+        let cur_cursor: Option<String> =
+            sqlx::query_scalar("SELECT scanned_through FROM scan_cursor WHERE repo = ?1")
+                .bind(repo)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if cur_cursor.as_deref() != expected_cursor {
+            return Ok(false);
+        }
 
         #[derive(FromRow)]
         struct RawRow {
@@ -1363,7 +1374,7 @@ impl Db {
             .await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Serialised read-modify-write for Revue coverage reports: only touches reported paths and

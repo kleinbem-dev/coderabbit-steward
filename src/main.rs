@@ -403,6 +403,14 @@ async fn run_daemon(args: DaemonArgs, api_token: Option<String>) -> Result<ExitC
     Ok(ExitCode::SUCCESS)
 }
 
+async fn release_timed_out_reconcile(
+    db: &Db, actuator: &mut GitHubActuator, repo: &str, run_id: i64, pr_u64: u64, owned_branches: &[String],
+) -> Result<()> {
+    let msg = "Proactive review reconciliation timed out; closing synthetic PR without advancing coverage.";
+    let _ = actuator.close_proactive_pr_and_cleanup(repo, pr_u64, msg, owned_branches).await;
+    db.finish_review_run(run_id, "reconcile_timeout").await
+}
+
 async fn run_scheduler_tick(
     db: &Db,
     actuator: &mut GitHubActuator,
@@ -451,16 +459,34 @@ async fn run_scheduler_tick(
                 .and_then(|s| s.strip_prefix("branches:"))
                 .map(|s| s.split('|').map(ToString::to_string).collect())
                 .unwrap_or_default();
+            let timed_out = run
+                .started_at
+                .parse::<Timestamp>()
+                .is_ok_and(|ts| ts < proactive_timeout_cutoff);
 
             match actuator.pr_coderabbit_outcome(&full, &run.head_sha).await {
                 Ok(Some(CheckRunOutcome::Reviewed { .. })) => {
-                    let parsed = match actuator.fetch_pr_findings(&full, pr_u64).await {
-                        Ok(f) => f,
+                    // Fetch all remote inputs before upserting findings so transient GitHub
+                    // errors cannot suppress critical-finding alerts on retry.
+                    let fetched = async {
+                        let parsed = actuator.fetch_pr_findings(&full, pr_u64).await?;
+                        let reviewed_files = actuator.fetch_pr_files(&full, pr_u64).await?;
+                        let cursor = db.get_scan_cursor(&full).await?;
+                        let live_blobs = actuator.fetch_tree_blobs(&full, &repo.default_branch).await?;
+                        anyhow::Ok((parsed, reviewed_files, cursor, live_blobs))
+                    }
+                    .await;
+                    let (parsed, reviewed_files, mut cursor, mut live_blobs) = match fetched {
+                        Ok(v) => v,
                         Err(err) => {
-                            warn!(repo = %full, pr = pr_u64, error = %err, "failed to fetch proactive PR findings; will retry");
+                            warn!(repo = %full, pr = pr_u64, error = %err, timed_out, "failed to fetch proactive reconciliation data");
+                            if timed_out {
+                                release_timed_out_reconcile(db, actuator, &full, run.id, pr_u64, &owned_branches).await?;
+                            }
                             continue;
                         }
                     };
+
                     let mut new_critical = 0usize;
                     let mut upsert_failed = false;
                     for f in &parsed {
@@ -479,36 +505,6 @@ async fn run_scheduler_tick(
                             }
                         }
                     }
-                    if upsert_failed {
-                        continue;
-                    }
-
-                    // Advance coverage for every file reviewed in this proactive batch before finishing.
-                    let reviewed_files = match actuator.fetch_pr_files(&full, pr_u64).await {
-                        Ok(files) => files,
-                        Err(err) => {
-                            warn!(repo = %full, pr = pr_u64, error = %err, "failed to fetch proactive PR files; will retry");
-                            continue;
-                        }
-                    };
-                    let live_blobs = match actuator
-                        .fetch_tree_blobs(&full, &repo.default_branch)
-                        .await
-                    {
-                        Ok(blobs) => blobs,
-                        Err(err) => {
-                            warn!(repo = %full, pr = pr_u64, error = %err, "failed to fetch default-branch blobs for proactive reconciliation; will retry");
-                            continue;
-                        }
-                    };
-                    db.apply_proactive_coverage(
-                        &full,
-                        &reviewed_files,
-                        &run.head_sha,
-                        &live_blobs,
-                    )
-                    .await?;
-
                     if new_critical > 0
                         && let Some(client) = ntfy
                     {
@@ -518,18 +514,52 @@ async fn run_scheduler_tick(
                             "urgent",
                         );
                     }
-                    let all_findings = db.list_findings(Some(&full), None).await.unwrap_or_default();
-                    let open_findings: Vec<_> = all_findings
-                        .into_iter()
-                        .filter(|f| matches!(f.status.as_str(), "new" | "real" | "needs-martin"))
-                        .collect();
-                    let issue_body = render_findings_issue_body(&full, &open_findings);
-                    let existing_issue = db.get_findings_issue_number(&full).await.unwrap_or(None);
-                    if let Ok(Some(num)) = actuator
-                        .sync_findings_issue(&full, existing_issue, &issue_body, !open_findings.is_empty())
-                        .await
-                    {
-                        let _ = db.set_findings_issue_number(&full, num).await;
+                    if upsert_failed {
+                        if timed_out {
+                            release_timed_out_reconcile(db, actuator, &full, run.id, pr_u64, &owned_branches).await?;
+                        }
+                        continue;
+                    }
+
+                    // Advance coverage only if scan_cursor did not move while fetching the tree;
+                    // retry once with a fresh tree snapshot if the poller advanced concurrently.
+                    let mut coverage_applied = db
+                        .apply_proactive_coverage(&full, &reviewed_files, &run.head_sha, &live_blobs, cursor.as_deref())
+                        .await?;
+                    if !coverage_applied {
+                        cursor = db.get_scan_cursor(&full).await?;
+                        if let Ok(fresh_blobs) = actuator.fetch_tree_blobs(&full, &repo.default_branch).await {
+                            live_blobs = fresh_blobs;
+                            coverage_applied = db
+                                .apply_proactive_coverage(&full, &reviewed_files, &run.head_sha, &live_blobs, cursor.as_deref())
+                                .await?;
+                        }
+                    }
+                    if !coverage_applied {
+                        warn!(repo = %full, pr = pr_u64, timed_out, "tree snapshot became stale during proactive coverage commit");
+                        if timed_out {
+                            release_timed_out_reconcile(db, actuator, &full, run.id, pr_u64, &owned_branches).await?;
+                        }
+                        continue;
+                    }
+
+                    if let (Ok(all_findings), Ok(existing_issue)) = (
+                        db.list_findings(Some(&full), None).await,
+                        db.get_findings_issue_number(&full).await,
+                    ) {
+                        let open_findings: Vec<_> = all_findings
+                            .into_iter()
+                            .filter(|f| matches!(f.status.as_str(), "new" | "real" | "needs-martin"))
+                            .collect();
+                        let issue_body = render_findings_issue_body(&full, &open_findings);
+                        if let Ok(Some(num)) = actuator
+                            .sync_findings_issue(&full, existing_issue, &issue_body, !open_findings.is_empty())
+                            .await
+                        {
+                            let _ = db.set_findings_issue_number(&full, num).await;
+                        }
+                    } else {
+                        warn!(repo = %full, "skipping findings-issue sync after DB read error");
                     }
                     let comment = format!(
                         "CodeRabbit finished reviewing this proactive batch ({} finding(s) recorded). Closing synthetic PR and cleaning up `review/**` branches.",
@@ -557,10 +587,6 @@ async fn run_scheduler_tick(
                 }
                 _ => {
                     let closed = actuator.is_pr_closed(&full, pr_u64).await.unwrap_or(false);
-                    let timed_out = run
-                        .started_at
-                        .parse::<Timestamp>()
-                        .is_ok_and(|ts| ts < proactive_timeout_cutoff);
                     if closed || timed_out {
                         let outcome = if closed { "closed" } else { "timeout" };
                         if !closed {

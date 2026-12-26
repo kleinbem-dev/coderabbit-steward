@@ -383,3 +383,61 @@ async fn check_run_observation_transitions_once_from_in_progress_to_completed() 
         .unwrap();
     assert!(!third);
 }
+
+#[tokio::test]
+async fn apply_proactive_coverage_rejects_stale_tree_when_cursor_advanced() {
+    use coderabbit_steward::coverage::CommitFileChange;
+    use std::collections::HashMap;
+
+    let (_dir, db) = test_db().await;
+    let repo = "kleinbem/proactive";
+    db.set_scan_cursor(repo, "commit_c").await.unwrap();
+    db.upsert_file_coverage(
+        repo,
+        &FileCoverageState {
+            path: "src/lib.rs".into(),
+            reviewed_blob: Some("blob_a".into()),
+            current_blob: Some("blob_c".into()),
+            reviewed_commit: Some("commit_a".into()),
+            by: Some("pr".into()),
+            unreviewed_lines: 20,
+            unreviewed_since: Some("2026-11-22T10:00:00Z".into()),
+            excluded: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Tree snapshot fetched at commit_b (before poller advanced to commit_c) must NOT clear blob_c.
+    let stale_tree = HashMap::from([("src/lib.rs".to_string(), "blob_b".to_string())]);
+    let reviewed = vec![CommitFileChange {
+        path: "src/lib.rs".into(),
+        blob_sha: Some("blob_b".into()),
+        lines_changed: 10,
+        removed: false,
+    }];
+    let applied = db
+        .apply_proactive_coverage(repo, &reviewed, "snap_b", &stale_tree, Some("commit_b"))
+        .await
+        .unwrap();
+    assert!(!applied);
+    let row = db.list_file_coverage(repo).await.unwrap().pop().unwrap();
+    assert_eq!(row.current_blob.as_deref(), Some("blob_c"));
+    assert_eq!(row.unreviewed_lines, 20);
+
+    // Matching cursor commits normally.
+    let fresh_tree = HashMap::from([("src/lib.rs".to_string(), "blob_c".to_string())]);
+    let reviewed_c = vec![CommitFileChange {
+        path: "src/lib.rs".into(),
+        blob_sha: Some("blob_c".into()),
+        lines_changed: 20,
+        removed: false,
+    }];
+    let applied_c = db
+        .apply_proactive_coverage(repo, &reviewed_c, "snap_c", &fresh_tree, Some("commit_c"))
+        .await
+        .unwrap();
+    assert!(applied_c);
+    let row_c = db.list_file_coverage(repo).await.unwrap().pop().unwrap();
+    assert_eq!(row_c.unreviewed_lines, 0);
+}
