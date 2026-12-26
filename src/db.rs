@@ -31,6 +31,26 @@ pub enum DeleteQueueOutcome {
     NotFound,
 }
 
+#[derive(Debug, Clone)]
+pub enum PollObservation {
+    CheckRun {
+        github_id: i64,
+        pr: u64,
+        payload: String,
+        outcome: crate::parse::check_run::CheckRunOutcome,
+        outcome_json: String,
+        is_completed: bool,
+        author: String,
+    },
+    BotMessage {
+        kind: &'static str,
+        github_id: i64,
+        pr: u64,
+        payload: String,
+        msg: crate::parse::comment::BotMessage,
+        outcome_json: Option<String>,
+    },
+}
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct RepoRow {
     pub id: i64,
@@ -382,6 +402,16 @@ impl Db {
         outcome_json: &str,
         is_completed: bool,
     ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let ok = Self::record_check_run_observation_tx(&mut tx, repo, github_id, pr_number, payload, outcome_json, is_completed).await?;
+        tx.commit().await?;
+        Ok(ok)
+    }
+
+    async fn record_check_run_observation_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, repo: &str, github_id: i64,
+        pr_number: Option<i64>, payload: &str, outcome_json: &str, is_completed: bool,
+    ) -> Result<bool> {
         let now = now_rfc3339();
         let res = sqlx::query(
             "INSERT OR IGNORE INTO observations (repo, kind, github_id, pr_number, payload, seen_at, parsed, parse_outcome)
@@ -393,7 +423,7 @@ impl Db {
         .bind(payload)
         .bind(&now)
         .bind(outcome_json)
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         if res.rows_affected() > 0 {
             return Ok(true);
@@ -403,7 +433,7 @@ impl Db {
         )
         .bind(repo)
         .bind(github_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut **tx)
         .await?;
         let prev = existing
             .and_then(|(po,)| po)
@@ -439,7 +469,7 @@ impl Db {
         .bind(pr_number)
         .bind(repo)
         .bind(github_id)
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         Ok(updated.rows_affected() > 0)
     }
@@ -611,16 +641,66 @@ impl Db {
         self.save_budget_ledger_unlocked(repo, ledger, now).await
     }
 
-    async fn save_budget_ledger_unlocked(
+    /// Atomically record polled observations and commit their budget-ledger updates in one
+    /// transaction so a failed ledger save never leaves a terminal observation suppressing retries.
+    pub async fn commit_poll_observations_and_ledger(
         &self,
         repo: &str,
-        ledger: &BudgetLedger,
         now: Timestamp,
+        items: &[PollObservation],
+    ) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let _guard = self.ledger_lock.lock().await;
+        let mut ledger = self.load_budget_ledger(repo).await?;
+        let mut tx = self.pool.begin().await?;
+        let mut applied = 0usize;
+        let now_str = now_rfc3339();
+        for item in items {
+            match item {
+                PollObservation::CheckRun { github_id, pr, payload, outcome, outcome_json, is_completed, author } => {
+                    if Self::record_check_run_observation_tx(&mut tx, repo, *github_id, Some(*pr as i64), payload, outcome_json, *is_completed).await? {
+                        ledger.apply_check_run(outcome, Some(*pr), u64::try_from(*github_id).ok(), author, "observed_pr");
+                        applied += 1;
+                    }
+                }
+                PollObservation::BotMessage { kind, github_id, pr, payload, msg, outcome_json } => {
+                    let res = sqlx::query(
+                        "INSERT OR IGNORE INTO observations (repo, kind, github_id, pr_number, payload, seen_at, parsed, parse_outcome)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    )
+                    .bind(repo).bind(*kind).bind(*github_id).bind(Some(*pr as i64))
+                    .bind(payload).bind(&now_str).bind(if outcome_json.is_some() { 1 } else { 0 }).bind(outcome_json.as_deref())
+                    .execute(&mut *tx)
+                    .await?;
+                    if res.rows_affected() > 0 {
+                        ledger.apply_bot_message(msg);
+                        applied += 1;
+                    }
+                }
+            }
+        }
+        if applied > 0 {
+            Self::save_budget_ledger_tx(&mut tx, repo, &ledger, now).await?;
+        }
+        tx.commit().await?;
+        Ok(applied)
+    }
+
+    async fn save_budget_ledger_unlocked(&self, repo: &str, ledger: &BudgetLedger, now: Timestamp) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        Self::save_budget_ledger_tx(&mut tx, repo, ledger, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn save_budget_ledger_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, repo: &str, ledger: &BudgetLedger, now: Timestamp,
     ) -> Result<()> {
         let snap = ledger.snapshot(now);
         let now_str = now.to_string();
         let refill_samples_json = serde_json::to_string(&ledger.refill_samples)?;
-        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO budget_state (repo, pool, limit_per_hour, refill_minutes, refill_samples_json, remaining, next_free_at, confidence, fleet_cooldown_until, throttle_observed_at, deadline_observed_at, updated_at)
              VALUES (?1, 'pooled', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -647,7 +727,7 @@ impl Db {
         .bind(ledger.throttle_observed_at.map(|t| t.to_string()))
         .bind(ledger.deadline_observed_at.map(|t| t.to_string()))
         .bind(&now_str)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         let mut active_provisional_at: HashSet<String> = HashSet::new();
@@ -660,7 +740,7 @@ impl Db {
                 sqlx::query_as("SELECT id, state FROM spends WHERE repo = ?1 AND at = ?2 LIMIT 1")
                     .bind(repo)
                     .bind(&at_str)
-                    .fetch_optional(&mut *tx)
+                    .fetch_optional(&mut **tx)
                     .await?;
 
             match exists {
@@ -668,7 +748,7 @@ impl Db {
                     sqlx::query("UPDATE spends SET state = ?1 WHERE id = ?2")
                         .bind(sp.state.as_str())
                         .bind(id)
-                        .execute(&mut *tx)
+                        .execute(&mut **tx)
                         .await?;
                 }
                 None => {
@@ -684,7 +764,7 @@ impl Db {
                     .bind(sp.check_run_id.and_then(|v| i64::try_from(v).ok()))
                     .bind(sp.state.as_str())
                     .bind(&now_str)
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
                 }
                 _ => {}
@@ -696,18 +776,17 @@ impl Db {
         let stored_provisional: Vec<(i64, String)> =
             sqlx::query_as("SELECT id, at FROM spends WHERE repo = ?1 AND state = 'provisional'")
                 .bind(repo)
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut **tx)
                 .await?;
         for (id, at_str) in stored_provisional {
             if !active_provisional_at.contains(&at_str) {
                 sqlx::query("DELETE FROM spends WHERE id = ?1")
                     .bind(id)
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
             }
         }
 
-        tx.commit().await?;
         Ok(())
     }
 
