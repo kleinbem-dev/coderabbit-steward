@@ -957,6 +957,26 @@ impl Db {
         Ok(res.rows_affected() > 0)
     }
 
+    /// Time out a triggered queue row only if it is still in `triggered` state with the same
+    /// `updated_at` timestamp observed by the scheduler tick.
+    pub async fn timeout_queue_if_unchanged(
+        &self,
+        id: i64,
+        expected_updated_at: &str,
+    ) -> Result<bool> {
+        let now = now_rfc3339();
+        let res = sqlx::query(
+            "UPDATE queue SET state = 'timeout', updated_at = ?1
+             WHERE id = ?2 AND state = 'triggered' AND updated_at = ?3",
+        )
+        .bind(&now)
+        .bind(id)
+        .bind(expected_updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn update_queue_state(
         &self,
         id: i64,
@@ -1595,7 +1615,22 @@ impl Db {
         kind: &str,
         metadata: Option<&str>,
     ) -> Result<i64> {
+        self.record_review_run_and_consume_queue(repo, pr_number, head_sha, kind, metadata, None)
+            .await
+    }
+
+    /// Record an opened review run and mark its originating queue item `done` in one transaction.
+    pub async fn record_review_run_and_consume_queue(
+        &self,
+        repo: &str,
+        pr_number: i64,
+        head_sha: &str,
+        kind: &str,
+        metadata: Option<&str>,
+        queue_id: Option<i64>,
+    ) -> Result<i64> {
         let now = now_rfc3339();
+        let mut tx = self.pool.begin().await?;
         let id = sqlx::query_scalar::<_, i64>(
             "INSERT INTO review_runs (repo, pr_number, head_sha, kind, started_at, outcome)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
@@ -1606,8 +1641,16 @@ impl Db {
         .bind(kind)
         .bind(&now)
         .bind(metadata)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        if let Some(qid) = queue_id {
+            sqlx::query("UPDATE queue SET state = 'done', updated_at = ?1 WHERE id = ?2")
+                .bind(&now)
+                .bind(qid)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(id)
     }
 
