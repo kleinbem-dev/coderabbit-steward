@@ -1,0 +1,8 @@
+# Exclude lockfiles, fixtures, migrations, license, and docs from code-metrics.py
+Cargo.lock
+flake.lock
+web/package-lock.json
+LICENSE
+docs/**
+migrations/**
+tests/fixtures/**
