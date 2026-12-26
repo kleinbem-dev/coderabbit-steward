@@ -160,9 +160,12 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<ExitCode> {
     let api_token = resolve_api_token(cli.api_token, cli.api_token_file.as_deref())?;
-    let api = ApiClient::new(&cli.url, api_token.clone())?;
+    if let Commands::Daemon(args) = cli.command {
+        return run_daemon(*args, api_token).await;
+    }
+    let api = ApiClient::new(&cli.url, api_token)?;
     match cli.command {
-        Commands::Daemon(args) => run_daemon(*args, api_token).await,
+        Commands::Daemon(_) => unreachable!(),
         Commands::Free { repo } => {
             let snap: BudgetSnapshot = api
                 .get(&format!("/api/v1/budget/{}", repo_path(&repo)?), &[])

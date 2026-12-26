@@ -18,6 +18,15 @@ impl NtfyClient {
     pub fn new(url: String, token: Option<String>) -> Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let downgrade = attempt.url().scheme() == "http"
+                    && attempt.previous().iter().any(|p| p.scheme() == "https");
+                if downgrade || attempt.previous().len() >= 10 {
+                    attempt.error("unsafe or excessive redirect")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()?;
         Ok(Self {
             client,

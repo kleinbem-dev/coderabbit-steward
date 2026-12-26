@@ -163,3 +163,41 @@ fn api_token_comes_from_the_flag_or_the_file_and_is_never_empty() {
     assert!(resolve_api_token(None, Some(&file)).is_err());
     assert!(resolve_api_token(None, Some(&dir.path().join("missing"))).is_err());
 }
+
+#[tokio::test]
+async fn api_client_requires_https_for_remote_tokens_and_rejects_patch_redirects() {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::response::Redirect;
+    use axum::routing::{get, patch};
+
+    // Remote HTTP with token is rejected; remote HTTPS and loopback HTTP are allowed.
+    assert!(ApiClient::new("http://steward.example.com", Some("tok".into())).is_err());
+    assert!(ApiClient::new("https://steward.example.com", Some("tok".into())).is_ok());
+    assert!(ApiClient::new("http://127.0.0.1:8484", Some("tok".into())).is_ok());
+    assert!(ApiClient::new("http://localhost:8484", Some("tok".into())).is_ok());
+    assert!(ApiClient::new("http://[::1]:8484", Some("tok".into())).is_ok());
+
+    // Redirecting PATCH to a 200 login page must NOT report success.
+    let router = Router::new()
+        .route("/api/v1/findings/1", patch(|| async { Redirect::to("/login") }))
+        .route("/api/v1/findings/2", patch(|| async { StatusCode::OK }))
+        .route("/login", get(|| async { (StatusCode::OK, "login page") }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = ApiClient::new(&format!("http://{addr}"), Some("tok".into())).unwrap();
+
+    assert!(client.patch("/api/v1/findings/1", &json!({"status": "fixed"})).await.is_err());
+    assert!(client.patch("/api/v1/findings/2", &json!({"status": "fixed"})).await.is_err());
+}
+
+#[test]
+fn revue_client_rejects_query_or_fragment_urls() {
+    use coderabbit_steward::actuator::revue::RevueClient;
+
+    assert!(RevueClient::new("https://revue.example/?tenant=a".into(), None).is_err());
+    assert!(RevueClient::new("https://revue.example/#frag".into(), None).is_err());
+    assert!(RevueClient::new("https://revue.example/subpath/".into(), None).is_ok());
+    assert!(RevueClient::new("http://127.0.0.1:8080".into(), None).is_ok());
+}
