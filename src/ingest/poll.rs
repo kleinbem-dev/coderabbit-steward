@@ -408,6 +408,8 @@ impl GitHubPoller {
                     };
                     let raw = serde_json::to_string(&cr)?;
                     if let Some(outcome) = parse_check_run(&raw) {
+                        let cr_is_completed =
+                            cr.get("status").and_then(Value::as_str) == Some("completed");
                         let outcome_json = serde_json::to_string(&outcome)?;
                         let inserted = self
                             .db
@@ -417,7 +419,7 @@ impl GitHubPoller {
                                 Some(pr.number as i64),
                                 &raw,
                                 &outcome_json,
-                                matches!(outcome, CheckRunOutcome::InProgress { .. }),
+                                cr_is_completed,
                             )
                             .await?;
                         if inserted {
@@ -769,7 +771,7 @@ impl GitHubPoller {
             {
                 match outcome {
                     CheckRunOutcome::Reviewed { .. } => return Ok(ReviewCheckStatus::Reviewed),
-                    CheckRunOutcome::InProgress { .. } => pending = true,
+                    CheckRunOutcome::InProgress { .. } | CheckRunOutcome::Queued => pending = true,
                     _ => {}
                 }
             }

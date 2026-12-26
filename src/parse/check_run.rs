@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckRunOutcome {
+    Queued,
     InProgress {
         started_at: Timestamp,
     },
@@ -60,12 +61,10 @@ struct RawCheckApp {
 /// Parse a GitHub check_run JSON payload. Returns `None` if it is not a CodeRabbit check run.
 pub fn parse_check_run(payload: &str) -> Option<CheckRunOutcome> {
     let raw: RawCheckRun = serde_json::from_str(payload).ok()?;
-    let is_cr = raw.name == "CodeRabbit"
-        || raw
-            .app
-            .as_ref()
-            .and_then(|a| a.slug.as_deref())
-            .is_some_and(|s| s == "coderabbitai");
+    let is_cr = match raw.app.as_ref().and_then(|a| a.slug.as_deref()) {
+        Some(slug) => slug == "coderabbitai",
+        None => raw.name == "CodeRabbit",
+    };
     if !is_cr {
         return None;
     }
@@ -83,11 +82,7 @@ pub fn parse_check_run(payload: &str) -> Option<CheckRunOutcome> {
     if raw.status == "in_progress" || raw.status == "queued" {
         return Some(match started_at {
             Some(ts) => CheckRunOutcome::InProgress { started_at: ts },
-            None => CheckRunOutcome::Unrecognised {
-                status: raw.status,
-                conclusion: raw.conclusion,
-                title: (!title.is_empty()).then_some(title),
-            },
+            None => CheckRunOutcome::Queued,
         });
     }
 

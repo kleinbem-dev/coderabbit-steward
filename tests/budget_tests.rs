@@ -1,5 +1,5 @@
 use coderabbit_steward::budget::{BudgetLedger, Confidence};
-use coderabbit_steward::parse::check_run::CheckRunOutcome;
+use coderabbit_steward::parse::check_run::{CheckRunOutcome, parse_check_run};
 use coderabbit_steward::parse::comment::BotMessage;
 use jiff::{SignedDuration, Timestamp};
 
@@ -317,4 +317,129 @@ fn zero_remaining_footer_falls_back_to_footer_timestamp_when_prior_spend_expired
         snap.next_free_at,
         Some(t_footer + SignedDuration::from_mins(60))
     );
+}
+
+#[test]
+fn check_run_rate_limit_does_not_suppress_accompanying_comment_deadline() {
+    let mut ledger = BudgetLedger::default();
+    let t_spend = ts("2026-11-22T09:05:00Z");
+    let t_rl_start = ts("2026-11-22T10:00:00Z");
+    let t_rl_comment = ts("2026-11-22T10:00:01Z");
+    let t_rl_done = ts("2026-11-22T10:00:05Z");
+
+    ledger.apply_check_run(
+        &CheckRunOutcome::Reviewed {
+            started_at: t_spend,
+            completed_at: Some(t_spend + SignedDuration::from_mins(1)),
+        },
+        Some(1),
+        Some(10),
+        "kleinbem",
+        "pr",
+    );
+    // Polling applies check runs before comments: completed_at (10:00:05) > comment (10:00:01).
+    ledger.apply_check_run(
+        &CheckRunOutcome::RateLimited {
+            started_at: t_rl_start,
+            completed_at: Some(t_rl_done),
+        },
+        Some(2),
+        Some(20),
+        "kleinbem",
+        "pr",
+    );
+    ledger.apply_bot_message(&BotMessage::RateLimited {
+        at: t_rl_comment,
+        minutes_until_free: 60,
+    });
+
+    // At 10:06 the 09:05 spend has expired, but the explicit retry deadline (11:00:01) remains.
+    let snap = ledger.snapshot(ts("2026-11-22T10:06:00Z"));
+    assert!(!snap.free);
+    assert_eq!(
+        snap.next_free_at,
+        Some(t_rl_comment + SignedDuration::from_mins(60))
+    );
+}
+
+#[test]
+fn newer_positive_summary_clears_inferred_zero_budget_deadline() {
+    let mut ledger = BudgetLedger::default();
+    let t_zero = ts("2026-11-22T10:00:00Z");
+    let t_pos = ts("2026-11-22T10:30:00Z");
+
+    ledger.apply_bot_message(&BotMessage::ReviewSummary {
+        at: t_zero,
+        limit: Some(1),
+        remaining_after: Some(0),
+        actionable_comments: Some(0),
+        files_processed: Some(1),
+        no_actionable: true,
+    });
+    assert!(!ledger.snapshot(t_zero + SignedDuration::from_mins(1)).free);
+
+    ledger.apply_bot_message(&BotMessage::ReviewSummary {
+        at: t_pos,
+        limit: Some(2),
+        remaining_after: Some(1),
+        actionable_comments: Some(1),
+        files_processed: Some(1),
+        no_actionable: false,
+    });
+    let snap = ledger.snapshot(t_pos + SignedDuration::from_mins(1));
+    assert!(snap.free);
+    assert_eq!(snap.remaining, 2);
+}
+
+#[test]
+fn expired_provisional_deadline_does_not_hide_later_confirmed_deadline() {
+    let mut ledger = BudgetLedger::default();
+    let t_prov = ts("2026-11-22T10:00:00Z");
+    let t_conf = ts("2026-11-22T10:05:00Z");
+    let now = ts("2026-11-22T10:15:00Z");
+
+    ledger.apply_check_run(
+        &CheckRunOutcome::InProgress { started_at: t_prov },
+        Some(1),
+        Some(1),
+        "kleinbem",
+        "pr",
+    );
+    ledger.apply_check_run(
+        &CheckRunOutcome::Reviewed {
+            started_at: t_conf,
+            completed_at: None,
+        },
+        Some(2),
+        Some(2),
+        "kleinbem",
+        "pr",
+    );
+
+    let snap = ledger.snapshot(now);
+    assert!(!snap.free);
+    assert_eq!(snap.next_free_at, Some(t_conf + SignedDuration::from_mins(60)));
+}
+
+#[test]
+fn check_run_rejects_foreign_app_and_preserves_queued_without_started_at() {
+    let spoofed = r#"{
+        "name": "CodeRabbit",
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-11-22T12:00:00Z",
+        "output": { "title": "Finished" },
+        "app": { "slug": "other-ci-app" }
+    }"#;
+    assert!(parse_check_run(spoofed).is_none());
+
+    let queued = r#"{
+        "name": "CodeRabbit",
+        "status": "queued",
+        "conclusion": null,
+        "started_at": null,
+        "output": { "title": "" },
+        "app": { "slug": "coderabbitai" }
+    }"#;
+    assert_eq!(parse_check_run(queued), Some(CheckRunOutcome::Queued));
 }
