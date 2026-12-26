@@ -411,6 +411,20 @@ async fn release_timed_out_reconcile(
     db.finish_review_run(run_id, "reconcile_timeout").await
 }
 
+fn is_permanent_dispatch_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+            matches!(
+                e.status(),
+                Some(
+                    reqwest::StatusCode::NOT_FOUND
+                        | reqwest::StatusCode::GONE
+                        | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+                )
+            )
+        })
+    })
+}
 async fn run_scheduler_tick(
     db: &Db,
     actuator: &mut GitHubActuator,
@@ -606,9 +620,11 @@ async fn run_scheduler_tick(
             }
         }
 
+        // Read queue before budget ledger (reverse of webhook write order: ledger then queue)
+        // so a tick cannot pair a stale free budget with an already-completed queue.
+        let active = db.list_active_queue(&full).await?;
         let ledger = db.load_budget_ledger(&full).await?;
         let snap = ledger.snapshot(now);
-        let active = db.list_active_queue(&full).await?;
 
         let triggered = active.iter().find(|q| q.state == "triggered");
         let has_pending_trigger = triggered.is_some() || !db.list_open_proactive_runs(&full).await?.is_empty();
@@ -662,6 +678,12 @@ async fn run_scheduler_tick(
                     .iter()
                     .filter(|q| q.state == "waiting" && q.kind == "proactive"),
             )
+            .filter(|q| {
+                q.not_before
+                    .as_deref()
+                    .and_then(|s| s.parse::<Timestamp>().ok())
+                    .is_none_or(|nb| nb <= now)
+            })
             .find_map(|q| {
                 let paths: Vec<String> = q
                     .paths_json
@@ -710,9 +732,10 @@ async fn run_scheduler_tick(
 
         match decide(&input) {
             ScheduledAction::TimeoutPending => {
-                if let Some(q) = triggered {
+                if let Some(q) = triggered
+                    && db.timeout_queue_if_unchanged(q.id, &q.updated_at).await?
+                {
                     warn!(repo = %full, queue_id = q.id, pr = ?q.pr_number, "pending trigger timed out after 15m");
-                    db.update_queue_state(q.id, "timeout", None).await?;
                     if let Some(client) = ntfy {
                         client.send(
                             &format!("cr-steward: stuck trigger in {full}"),
@@ -729,35 +752,42 @@ async fn run_scheduler_tick(
                 queue_id,
                 pr_number: Some(pr),
             } => {
+                if !db.mark_queue_triggered_if_waiting(queue_id).await? {
+                    continue;
+                }
                 info!(repo = %full, queue_id, pr, "triggering queued on-demand CodeRabbit review");
                 match actuator.retrigger_cr_review_label(&full, pr).await {
                     Ok(()) => {
-                        if db.mark_queue_triggered_if_waiting(queue_id).await? {
-                            match actuator.get_pr_head_sha(&full, pr).await {
-                                Ok(Some(sha)) => {
-                                    if let Err(err) = actuator
-                                        .post_steward_check_run(
-                                            &full,
-                                            &sha,
-                                            "Re-triggered CodeRabbit review",
-                                            "Budget became free; re-applied `cr-review` label.",
-                                            "completed",
-                                            Some("neutral"),
-                                        )
-                                        .await
-                                    {
-                                        warn!(repo = %full, pr, error = %err, "failed to post cr-steward check run");
-                                    }
+                        match actuator.get_pr_head_sha(&full, pr).await {
+                            Ok(Some(sha)) => {
+                                if let Err(err) = actuator
+                                    .post_steward_check_run(
+                                        &full,
+                                        &sha,
+                                        "Re-triggered CodeRabbit review",
+                                        "Budget became free; re-applied `cr-review` label.",
+                                        "completed",
+                                        Some("neutral"),
+                                    )
+                                    .await
+                                {
+                                    warn!(repo = %full, pr, error = %err, "failed to post cr-steward check run");
                                 }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    warn!(repo = %full, pr, error = %err, "failed to fetch PR head sha");
-                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                warn!(repo = %full, pr, error = %err, "failed to fetch PR head sha");
                             }
                         }
                     }
                     Err(err) => {
                         error!(repo = %full, queue_id, pr, error = %err, "failed to re-trigger cr-review label");
+                        if is_permanent_dispatch_error(&err) {
+                            db.update_queue_state(queue_id, "failed", None).await?;
+                        } else {
+                            let retry_at = (now + SignedDuration::from_mins(10)).to_string();
+                            db.update_queue_state(queue_id, "waiting", Some(&retry_at)).await?;
+                        }
                         if let Some(client) = ntfy {
                             client.send(
                                 &format!("cr-steward: re-trigger failed in {full}#{pr}"),
@@ -782,6 +812,11 @@ async fn run_scheduler_tick(
             }
             ScheduledAction::TriggerProactive => {
                 if let Some((queued_id, _, batch)) = proactive_choice {
+                    if let Some(qid) = queued_id
+                        && !db.mark_queue_triggered_if_waiting(qid).await?
+                    {
+                        continue;
+                    }
                     info!(
                         repo = %full,
                         area = %batch.area,
@@ -796,17 +831,15 @@ async fn run_scheduler_tick(
                         Ok(opened) => {
                             let branch_meta =
                                 format!("branches:{}|{}", opened.base_branch, opened.head_branch);
-                            db.record_review_run(
+                            db.record_review_run_and_consume_queue(
                                 &full,
                                 i64::try_from(opened.pr_number).unwrap_or(0),
                                 &opened.head_sha,
                                 "proactive",
                                 Some(&branch_meta),
+                                queued_id,
                             )
                             .await?;
-                            if let Some(qid) = queued_id {
-                                let _ = db.update_queue_state(qid, "done", None).await;
-                            }
                             proactive_today_fleet += 1;
                             open_proactive_fleet += 1;
                             info!(
@@ -819,6 +852,14 @@ async fn run_scheduler_tick(
                         }
                         Err(err) => {
                             error!(repo = %full, area = %batch.area, error = %err, "failed to open proactive PR");
+                            if let Some(qid) = queued_id {
+                                if is_permanent_dispatch_error(&err) {
+                                    db.update_queue_state(qid, "failed", None).await?;
+                                } else {
+                                    let retry_at = (now + SignedDuration::from_mins(10)).to_string();
+                                    db.update_queue_state(qid, "waiting", Some(&retry_at)).await?;
+                                }
+                            }
                             if let Some(client) = ntfy {
                                 client.send(
                                     &format!("cr-steward: proactive PR failed in {full}"),
