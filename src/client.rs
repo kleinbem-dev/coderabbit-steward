@@ -1,11 +1,23 @@
 //! HTTP client for the daemon's API, behind the CLI's client subcommands.
 
 use anyhow::{Context, Result};
-use reqwest::{Method, RequestBuilder, Response};
+use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host_str() {
+        Some("localhost") => true,
+        Some(h) => h
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
+}
 
 /// The API token from `--api-token`, else from the token file. `None` when neither is set.
 ///
@@ -33,9 +45,22 @@ pub struct ApiClient {
 
 impl ApiClient {
     pub fn new(base_url: &str, token: Option<String>) -> Result<Self> {
+        let parsed = Url::parse(base_url)
+            .with_context(|| format!("invalid CR_STEWARD_URL: {base_url}"))?;
+        if token.is_some() {
+            match parsed.scheme() {
+                "https" => {}
+                "http" if is_loopback_host(&parsed) => {}
+                scheme => anyhow::bail!(
+                    "refusing non-HTTPS URL ({scheme}://{}) when an API token is configured; HTTP is allowed only for loopback hosts",
+                    parsed.host_str().unwrap_or("")
+                ),
+            }
+        }
         let http = reqwest::Client::builder()
             .user_agent(concat!("cr-steward/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             http,
@@ -55,10 +80,15 @@ impl ApiClient {
         Ok(self.send(req).await?.json().await?)
     }
 
-    /// `PATCH` for endpoints that answer without a body.
+    /// `PATCH` for endpoints that answer `204 No Content`.
     pub async fn patch<B: Serialize>(&self, path: &str, body: &B) -> Result<()> {
         let req = self.request(Method::PATCH, path).json(body);
-        self.send(req).await?;
+        let resp = self.send(req).await?;
+        let status = resp.status();
+        if status != StatusCode::NO_CONTENT {
+            let url = resp.url().to_string();
+            anyhow::bail!("{url}: expected 204 No Content, got {status}");
+        }
         Ok(())
     }
 
