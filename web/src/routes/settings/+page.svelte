@@ -37,7 +37,11 @@
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ mode })
 			});
+			const prev = settings;
 			settings = s;
+			if (!prev || repoCap === prev.repo_daily_cap) repoCap = s.repo_daily_cap;
+			if (!prev || fleetCap === prev.fleet_daily_cap) fleetCap = s.fleet_daily_cap;
+			if (!prev || quietMinutes === prev.quiet_minutes) quietMinutes = s.quiet_minutes;
 			statusMsg = `Mode set to ${s.mode}.`;
 			error = null;
 		} catch (e) {
