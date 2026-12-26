@@ -48,6 +48,7 @@ struct RawComment {
     user: Option<RawUser>,
     body: Option<String>,
     created_at: Option<String>,
+    updated_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,17 +80,36 @@ pub fn parse_issue_comment(payload: &str) -> Option<BotMessage> {
     }
     let body = raw.body.as_deref().unwrap_or("");
     let at = raw
-        .created_at
+        .updated_at
         .as_deref()
         .and_then(parse_timestamp)
+        .or_else(|| raw.created_at.as_deref().and_then(parse_timestamp))
         .unwrap_or(Timestamp::UNIX_EPOCH);
     Some(classify_bot_body(body, at))
 }
 
-pub fn classify_bot_body(body: &str, at: Timestamp) -> BotMessage {
-    let trimmed = body.trim();
+fn extract_section<'a>(body: &'a str, start_marker: &str, end_marker: &str) -> Option<&'a str> {
+    let (_, rest) = body.split_once(start_marker)?;
+    Some(rest.split_once(end_marker).map_or(rest, |(inner, _)| inner))
+}
 
-    if let Some(caps) = RE_NEXT_INCLUDED.captures(body)
+pub fn classify_bot_body(body: &str, at: Timestamp) -> BotMessage {
+    const RATE_LIMIT_START: &str =
+        "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->";
+    const RATE_LIMIT_END: &str =
+        "<!-- end of auto-generated comment: rate limited by coderabbit.ai -->";
+    const SKIP_START: &str =
+        "<!-- This is an auto-generated comment: skip review by coderabbit.ai -->";
+    const SKIP_END: &str =
+        "<!-- end of auto-generated comment: skip review by coderabbit.ai -->";
+    const REPLY_MARKER: &str = "<!-- This is an auto-generated reply by CodeRabbit -->";
+    const SUMMARY_MARKER: &str =
+        "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->";
+    const REVIEW_STATUS_MARKER: &str =
+        "<!-- This is an auto-generated comment by CodeRabbit for review status -->";
+
+    if let Some(section) = extract_section(body, RATE_LIMIT_START, RATE_LIMIT_END)
+        && let Some(caps) = RE_NEXT_INCLUDED.captures(section)
         && let Ok(mins) = caps[1].parse::<u32>()
     {
         return BotMessage::RateLimited {
@@ -98,25 +118,53 @@ pub fn classify_bot_body(body: &str, at: Timestamp) -> BotMessage {
         };
     }
 
-    if let Some(caps) = RE_PROBE_MORE.captures(body)
-        && let Ok(mins) = caps[1].parse::<u32>()
-    {
-        return BotMessage::ProbeRateLimited {
-            at,
-            minutes_until_free: mins,
-        };
+    if let Some(section) = extract_section(body, SKIP_START, SKIP_END) {
+        if section.contains("authored by a bot without an assigned CodeRabbit review seat") {
+            return BotMessage::SkippedBotAuthor { at };
+        }
+        if section.contains("## Review skipped") {
+            return BotMessage::Skipped { at };
+        }
     }
 
-    if body.contains("Reviews are available now") {
-        return BotMessage::ProbeAvailableNow { at };
-    }
+    let is_reply = body.contains(REPLY_MARKER);
+    let is_review_or_summary = body.contains(SUMMARY_MARKER)
+        || body.contains(REVIEW_STATUS_MARKER)
+        || RE_ACTIONABLE.is_match(body);
 
-    if body.contains("authored by a bot without an assigned CodeRabbit review seat") {
-        return BotMessage::SkippedBotAuthor { at };
-    }
-
-    if trimmed == "Review finished." || body.contains("Review finished.") {
-        return BotMessage::ReviewFinished { at };
+    if is_reply || !is_review_or_summary {
+        let trimmed = body.trim();
+        if let Some(caps) = RE_NEXT_INCLUDED.captures(body)
+            && let Ok(mins) = caps[1].parse::<u32>()
+        {
+            return BotMessage::RateLimited {
+                at,
+                minutes_until_free: mins,
+            };
+        }
+        if let Some(caps) = RE_PROBE_MORE.captures(body)
+            && let Ok(mins) = caps[1].parse::<u32>()
+        {
+            return BotMessage::ProbeRateLimited {
+                at,
+                minutes_until_free: mins,
+            };
+        }
+        if body.contains("Reviews are available now") {
+            return BotMessage::ProbeAvailableNow { at };
+        }
+        if body.contains("authored by a bot without an assigned CodeRabbit review seat") {
+            return BotMessage::SkippedBotAuthor { at };
+        }
+        if trimmed == "Review finished." || body.contains("Review finished.") {
+            return BotMessage::ReviewFinished { at };
+        }
+        if body.contains("## Review skipped") || body.contains("Review skipped.") {
+            return BotMessage::Skipped { at };
+        }
+        if body.contains("Review rate limited.") {
+            return BotMessage::StatusComment { at };
+        }
     }
 
     let actionable = RE_ACTIONABLE
@@ -142,14 +190,9 @@ pub fn classify_bot_body(body: &str, at: Timestamp) -> BotMessage {
         };
     }
 
-    if body.contains("## Review skipped") || body.contains("Review skipped.") {
-        return BotMessage::Skipped { at };
-    }
-
-    if body.contains("<!-- This is an auto-generated comment: summarize by coderabbit.ai -->")
+    if body.contains(SUMMARY_MARKER)
         || body.contains("Merge Risk:")
         || body.contains("Pre-merge checks")
-        || body.contains("Review rate limited.")
     {
         return BotMessage::StatusComment { at };
     }

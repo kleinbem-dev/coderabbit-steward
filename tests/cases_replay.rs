@@ -108,23 +108,49 @@ fn replay_all_recorded_cases() {
         }
 
         if let Some(exp_crs) = spec.get("check_runs").and_then(Value::as_array) {
-            // Note: check_runs.jsonl only contains the latest check run per head SHA,
-            // while expected.json may list superseded runs from timeline.
             assert!(
                 !outcomes.is_empty() || exp_crs.is_empty(),
                 "case {name}: expected check runs"
             );
-            let last_exp = exp_crs.last().unwrap();
-            let last_actual = outcomes.last().unwrap();
-            let exp_outcome = last_exp["outcome"].as_str().unwrap();
-            match (exp_outcome, last_actual) {
-                ("reviewed", CheckRunOutcome::Reviewed { .. })
-                | ("rate_limited", CheckRunOutcome::RateLimited { .. })
-                | ("skipped_label", CheckRunOutcome::SkippedLabel { .. })
-                | ("skipped_incremental", CheckRunOutcome::SkippedIncremental { .. })
-                | ("skipped_bot_author", CheckRunOutcome::SkippedBotAuthor { .. }) => {}
-                other => panic!("case {name}: unexpected last check run outcome: {other:?}"),
+            let check_match = |exp: &str, actual: &CheckRunOutcome| {
+                matches!(
+                    (exp, actual),
+                    ("reviewed", CheckRunOutcome::Reviewed { .. })
+                        | ("rate_limited", CheckRunOutcome::RateLimited { .. })
+                        | ("skipped_label", CheckRunOutcome::SkippedLabel { .. })
+                        | ("skipped_incremental", CheckRunOutcome::SkippedIncremental { .. })
+                        | ("skipped_bot_author", CheckRunOutcome::SkippedBotAuthor { .. })
+                )
+            };
+            if outcomes.len() == exp_crs.len() {
+                for (exp, actual) in exp_crs.iter().zip(outcomes.iter()) {
+                    let exp_outcome = exp["outcome"].as_str().unwrap();
+                    assert!(
+                        check_match(exp_outcome, actual),
+                        "case {name}: unexpected check run outcome: expected {exp_outcome}, got {actual:?}"
+                    );
+                }
+            } else {
+                let last_exp = exp_crs.last().unwrap()["outcome"].as_str().unwrap();
+                let last_actual = outcomes.last().unwrap();
+                assert!(
+                    check_match(last_exp, last_actual),
+                    "case {name}: unexpected last check run outcome: expected {last_exp}, got {last_actual:?}"
+                );
             }
+        }
+
+        if name == "skipped-no-label-then-labelled" {
+            assert!(
+                messages.iter().any(|m| matches!(m, BotMessage::Skipped { .. })),
+                "case {name}: expected final skipped comment to parse as BotMessage::Skipped, got {messages:?}"
+            );
+            assert!(
+                !messages
+                    .iter()
+                    .any(|m| matches!(m, BotMessage::ReviewSummary { .. })),
+                "case {name}: skipped comment must not be misclassified as ReviewSummary"
+            );
         }
 
         if let Some(rl) = spec.get("rate_limit") {
@@ -170,4 +196,36 @@ fn unrecognised_bot_comment_never_guesses() {
         snap.confidence,
         coderabbit_steward::budget::Confidence::Unknown
     );
+}
+
+#[test]
+fn comment_parser_uses_updated_at_and_ignores_quoted_control_phrases_in_reviews() {
+    let edited = r#"{
+        "user": { "login": "coderabbitai[bot]" },
+        "created_at": "2026-11-15T01:30:12Z",
+        "updated_at": "2026-11-15T02:00:49Z",
+        "body": "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nNext included review available in 55 minutes.\n<!-- end of auto-generated comment: rate limited by coderabbit.ai -->"
+    }"#;
+    assert_eq!(
+        parse_issue_comment(edited),
+        Some(BotMessage::RateLimited {
+            at: "2026-11-15T02:00:49Z".parse().unwrap(),
+            minutes_until_free: 55,
+        })
+    );
+
+    let review_with_quote = r#"{
+        "user": { "login": "coderabbitai[bot]" },
+        "submitted_at": "2026-11-15T02:00:00Z",
+        "body": "**Actionable comments posted: 1**\nFinding quotes `Reviews are available now` and `Review finished.`.\nYour plan provides up to 1 included review per hour; 0 remain after this review.\n<!-- This is an auto-generated comment by CodeRabbit for review status -->"
+    }"#;
+    assert!(matches!(
+        parse_pr_review(review_with_quote),
+        Some(BotMessage::ReviewSummary {
+            actionable_comments: Some(1),
+            limit: Some(1),
+            remaining_after: Some(0),
+            ..
+        })
+    ));
 }
