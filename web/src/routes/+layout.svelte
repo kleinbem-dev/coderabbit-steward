@@ -13,9 +13,19 @@
 		}
 	}
 
+	const initialToken = readStoredToken();
 	let showToken = $state(false);
-	let tokenInput = $state(readStoredToken());
+	let savedToken = $state(initialToken);
+	let tokenInput = $state(initialToken);
 	let tokenError = $state<string | null>(null);
+
+	function toggleTokenEditor() {
+		showToken = !showToken;
+		if (showToken) {
+			tokenInput = savedToken;
+			tokenError = null;
+		}
+	}
 
 	function saveToken(e: SubmitEvent) {
 		e.preventDefault();
@@ -27,6 +37,7 @@
 			} else {
 				localStorage.removeItem('cr_steward_token');
 			}
+			savedToken = trimmed;
 			tokenInput = trimmed;
 			showToken = false;
 			location.reload();
@@ -39,6 +50,7 @@
 		tokenError = null;
 		try {
 			localStorage.removeItem('cr_steward_token');
+			savedToken = '';
 			tokenInput = '';
 			showToken = false;
 			location.reload();
@@ -62,9 +74,9 @@
 			<button
 				type="button"
 				class="px-2 py-1 rounded border border-[var(--border)] hover:text-[var(--fg)]"
-				onclick={() => (showToken = !showToken)}
+				onclick={toggleTokenEditor}
 			>
-				{tokenInput.trim() ? 'API Token ✓' : 'API Token'}
+				{savedToken ? 'API Token ✓' : 'API Token'}
 			</button>
 			<span>Europe/Dublin</span>
 		</div>
@@ -82,7 +94,7 @@
 					class="flex-1 min-w-64 px-2.5 py-1 rounded border border-[var(--border)] bg-transparent"
 				/>
 				<button type="submit" class="px-3 py-1 rounded border border-[var(--border)]">Save</button>
-				{#if tokenInput.trim()}
+				{#if savedToken}
 					<button type="button" class="px-3 py-1 rounded border border-[var(--border)]" onclick={clearToken}>
 						Clear
 					</button>

@@ -37,8 +37,11 @@
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ mode })
 			});
+			const prev = settings;
 			settings = s;
-			syncInputs(s);
+			if (!prev || repoCap === prev.repo_daily_cap) repoCap = s.repo_daily_cap;
+			if (!prev || fleetCap === prev.fleet_daily_cap) fleetCap = s.fleet_daily_cap;
+			if (!prev || quietMinutes === prev.quiet_minutes) quietMinutes = s.quiet_minutes;
 			statusMsg = `Mode set to ${s.mode}.`;
 			error = null;
 		} catch (e) {
@@ -104,7 +107,7 @@
 			<div class="flex items-center justify-between">
 				<span>Mode</span>
 				<div class="flex gap-2">
-					{#each ['observe', 'on-demand', 'full'] as m}
+					{#each ['observe', 'on-demand', 'full'] as m (m)}
 						<button
 							class="px-3 py-1 rounded border border-[var(--border)] disabled:opacity-50"
 							class:font-semibold={settings.mode === m}
@@ -124,8 +127,9 @@
 					min="0"
 					max="500"
 					step="1"
+					disabled={saving}
 					bind:value={repoCap}
-					class="w-24 px-2 py-1 rounded border border-[var(--border)] bg-transparent text-right"
+					class="w-24 px-2 py-1 rounded border border-[var(--border)] bg-transparent text-right disabled:opacity-50"
 				/>
 			</div>
 			<div class="flex items-center justify-between">
@@ -136,8 +140,9 @@
 					min="0"
 					max="500"
 					step="1"
+					disabled={saving}
 					bind:value={fleetCap}
-					class="w-24 px-2 py-1 rounded border border-[var(--border)] bg-transparent text-right"
+					class="w-24 px-2 py-1 rounded border border-[var(--border)] bg-transparent text-right disabled:opacity-50"
 				/>
 			</div>
 			<div class="flex items-center justify-between">
@@ -148,8 +153,9 @@
 					min="0"
 					max="1440"
 					step="1"
+					disabled={saving}
 					bind:value={quietMinutes}
-					class="w-24 px-2 py-1 rounded border border-[var(--border)] bg-transparent text-right"
+					class="w-24 px-2 py-1 rounded border border-[var(--border)] bg-transparent text-right disabled:opacity-50"
 				/>
 			</div>
 			<div class="flex justify-end pt-1">

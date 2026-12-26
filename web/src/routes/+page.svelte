@@ -12,14 +12,22 @@
 	);
 	const forkCount = $derived(repos.filter((r) => r.is_fork).length);
 
+	let loadSeq = 0;
+
 	async function load() {
+		const seq = ++loadSeq;
 		try {
-			repos = await apiFetch<FleetRepoBudget[]>('/api/v1/budget');
+			const data = await apiFetch<FleetRepoBudget[]>('/api/v1/budget');
+			if (seq !== loadSeq) return;
+			repos = data;
 			error = null;
 		} catch (e) {
+			if (seq !== loadSeq) return;
 			error = e instanceof Error ? e.message : String(e);
 		} finally {
-			loading = false;
+			if (seq === loadSeq) {
+				loading = false;
+			}
 		}
 	}
 
@@ -118,7 +126,7 @@
 									class="px-2 py-0.5 text-xs rounded border border-[var(--border)] disabled:opacity-50"
 									class:text-emerald-500={r.proactive_enabled}
 									class:text-[var(--fg-muted)]={!r.proactive_enabled}
-									disabled={togglingRepo === r.repo}
+									disabled={togglingRepo !== null}
 									onclick={() => toggleRepo(r, 'proactive_enabled')}
 								>
 									{r.proactive_enabled ? 'On' : 'Paused'}
@@ -129,7 +137,7 @@
 									class="px-2 py-0.5 text-xs rounded border border-[var(--border)] disabled:opacity-50"
 									class:text-emerald-500={r.shepherd_enabled}
 									class:text-[var(--fg-muted)]={!r.shepherd_enabled}
-									disabled={togglingRepo === r.repo}
+									disabled={togglingRepo !== null}
 									onclick={() => toggleRepo(r, 'shepherd_enabled')}
 								>
 									{r.shepherd_enabled ? 'On' : 'Off'}
