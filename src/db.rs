@@ -24,6 +24,13 @@ pub struct Db {
     delivery_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteQueueOutcome {
+    Deleted,
+    NotWaiting,
+    NotFound,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct RepoRow {
     pub id: i64,
@@ -197,6 +204,31 @@ impl Db {
         Ok(rows)
     }
 
+    pub async fn update_repo_toggles(
+        &self,
+        owner: &str,
+        name: &str,
+        proactive_enabled: Option<bool>,
+        shepherd_enabled: Option<bool>,
+    ) -> Result<bool> {
+        let now = now_rfc3339();
+        let res = sqlx::query(
+            "UPDATE repos
+             SET proactive_enabled = COALESCE(?1, proactive_enabled),
+                 shepherd_enabled = COALESCE(?2, shepherd_enabled),
+                 updated_at = ?3
+             WHERE owner = ?4 AND name = ?5",
+        )
+        .bind(proactive_enabled.map(|v| if v { 1i64 } else { 0i64 }))
+        .bind(shepherd_enabled.map(|v| if v { 1i64 } else { 0i64 }))
+        .bind(&now)
+        .bind(owner)
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn set_repo_proactive(&self, owner: &str, name: &str, enabled: bool) -> Result<bool> {
         let now = now_rfc3339();
         let res = sqlx::query(
@@ -259,7 +291,9 @@ impl Db {
 
     pub async fn list_repos_with_waiting_full(&self) -> Result<Vec<String>> {
         let repos: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT repo FROM queue WHERE kind = 'full' AND state = 'waiting'",
+            "SELECT DISTINCT repo FROM queue
+             WHERE kind = 'full' AND state = 'waiting'
+               AND paths_json IS NOT NULL AND paths_json != '' AND paths_json != '[]'",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -800,12 +834,23 @@ impl Db {
         Ok(rows)
     }
 
-    pub async fn delete_queue_item(&self, id: i64) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM queue WHERE id = ?1")
+    pub async fn delete_queue_item(&self, id: i64) -> Result<DeleteQueueOutcome> {
+        let res = sqlx::query("DELETE FROM queue WHERE id = ?1 AND state = 'waiting'")
             .bind(id)
             .execute(&self.pool)
             .await?;
-        Ok(res.rows_affected() > 0)
+        if res.rows_affected() > 0 {
+            return Ok(DeleteQueueOutcome::Deleted);
+        }
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM queue WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        if exists.is_some() {
+            Ok(DeleteQueueOutcome::NotWaiting)
+        } else {
+            Ok(DeleteQueueOutcome::NotFound)
+        }
     }
 
     pub async fn clear_repo_waiting_queue(&self, repo: &str) -> Result<u64> {
@@ -1384,6 +1429,12 @@ impl Db {
             unreviewed_lines: i64,
         }
 
+        let current_cursor: Option<String> =
+            sqlx::query_scalar("SELECT scanned_through FROM scan_cursor WHERE repo = ?1")
+                .bind(repo)
+                .fetch_optional(&mut *tx)
+                .await?;
+
         for (path, blob_sha) in reported {
             if crate::coverage::is_excluded_path(path) {
                 continue;
@@ -1397,21 +1448,30 @@ impl Db {
             .fetch_optional(&mut *tx)
             .await?;
 
-            // Preserve pending changes when the incoming report describes an older blob or commit.
+            // Preserve pending changes when the incoming report describes an older blob or commit,
+            // or omits blob_sha without matching the current default-branch scan cursor.
             if let Some(ref ex) = existing
                 && ex.unreviewed_lines > 0
             {
-                let is_stale = if let Some(latest_blob) = ex.current_blob.as_deref() {
-                    match blob_sha.as_deref() {
-                        Some(incoming_blob) => incoming_blob != latest_blob,
-                        None => {
-                            ex.reviewed_commit.as_deref() != Some(commit_sha)
-                                || ex.reviewed_blob.as_deref() != Some(latest_blob)
+                let is_stale = match blob_sha.as_deref() {
+                    Some(incoming_blob) => {
+                        if let Some(latest_blob) = ex.current_blob.as_deref() {
+                            incoming_blob != latest_blob
+                        } else {
+                            ex.reviewed_commit.as_deref().is_some_and(|c| c != commit_sha)
+                                && ex.reviewed_blob.as_deref() != Some(incoming_blob)
                         }
                     }
-                } else {
-                    ex.reviewed_commit.as_deref().is_some_and(|c| c != commit_sha)
-                        && (blob_sha.is_none() || ex.reviewed_blob.as_deref() != blob_sha.as_deref())
+                    None => {
+                        if current_cursor.as_deref() == Some(commit_sha) {
+                            false
+                        } else if let Some(latest_blob) = ex.current_blob.as_deref() {
+                            ex.reviewed_commit.as_deref() != Some(commit_sha)
+                                || ex.reviewed_blob.as_deref() != Some(latest_blob)
+                        } else {
+                            ex.reviewed_commit.as_deref() != Some(commit_sha)
+                        }
+                    }
                 };
                 if is_stale {
                     continue;

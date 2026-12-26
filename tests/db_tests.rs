@@ -253,6 +253,41 @@ async fn stale_revue_coverage_without_blob_preserves_unreviewed_lines() {
         .unwrap();
     assert_eq!(row_stale.unreviewed_lines, 12);
     assert_eq!(row_stale.current_blob.as_deref(), Some("blob_b2"));
+
+    // Never-reviewed file without blob_sha is rejected when scan cursor does not match,
+    // and accepted when scan cursor matches commit_sha.
+    db.upsert_file_coverage(
+        repo,
+        &FileCoverageState {
+            path: "src/new.rs".to_string(),
+            reviewed_blob: None,
+            current_blob: Some("blob_cur".to_string()),
+            reviewed_commit: None,
+            by: None,
+            unreviewed_lines: 1,
+            unreviewed_since: Some("2026-11-22T11:00:00Z".to_string()),
+            excluded: false,
+        },
+    )
+    .await
+    .unwrap();
+    db.set_scan_cursor(repo, "commit_head").await.unwrap();
+    let after_old = db
+        .apply_revue_coverage(repo, "commit_older", &[("src/new.rs".to_string(), None)])
+        .await
+        .unwrap();
+    assert_eq!(
+        after_old.iter().find(|f| f.path == "src/new.rs").unwrap().unreviewed_lines,
+        1
+    );
+    let after_head = db
+        .apply_revue_coverage(repo, "commit_head", &[("src/new.rs".to_string(), None)])
+        .await
+        .unwrap();
+    assert_eq!(
+        after_head.iter().find(|f| f.path == "src/new.rs").unwrap().unreviewed_lines,
+        0
+    );
 }
 
 #[tokio::test]

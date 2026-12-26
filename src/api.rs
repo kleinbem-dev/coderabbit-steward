@@ -3,7 +3,7 @@ use crate::actuator::revue::RevueClient;
 use crate::budget::BudgetSnapshot;
 use crate::config::Mode;
 use crate::coverage::{self, CoverageSummary};
-use crate::db::{Db, FindingRow, QueueRow, SpendRow};
+use crate::db::{Db, DeleteQueueOutcome, FindingRow, QueueRow, SpendRow};
 use crate::findings::{FINDING_STATUSES, is_open_status};
 use crate::ingest::webhook::{handle_webhook_event, verify_signature};
 use crate::synthetic::split_full_repo_batches;
@@ -497,7 +497,26 @@ async fn post_review_request(
     State(state): State<AppState>,
     Json(req): Json<CreateReviewRequest>,
 ) -> Result<(StatusCode, Json<QueueRow>), (StatusCode, String)> {
-    if req.full.unwrap_or(false) {
+    let is_full = req.full.unwrap_or(false);
+    let has_pr = req.pr.is_some();
+    let has_paths = req.paths.is_some();
+    let mode_count = usize::from(is_full) + usize::from(has_pr) + usize::from(has_paths);
+    if mode_count != 1 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "specify exactly one of `full: true`, `pr`, or `paths`".to_string(),
+        ));
+    }
+    if let Some(ref paths) = req.paths
+        && paths.is_empty()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "`paths` must not be empty".to_string(),
+        ));
+    }
+
+    if is_full {
         let Some(tracked_repo) = state
             .db
             .list_repos()
@@ -517,12 +536,10 @@ async fn post_review_request(
 
         let batches = split_full_repo_batches(&cov_files, file_cap);
         if batches.is_empty() {
-            let row = state
-                .db
-                .enqueue_review(&req.repo, "full", None, None)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            return Ok((StatusCode::CREATED, Json(row)));
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "no reviewable files in coverage for full repo review".to_string(),
+            ));
         }
         let batches_json: Vec<String> = batches
             .into_iter()
@@ -695,15 +712,18 @@ async fn delete_queue_item(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let deleted = state
+    match state
         .db
         .delete_queue_item(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if deleted {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err((StatusCode::NOT_FOUND, "queue item not found".to_string()))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        DeleteQueueOutcome::Deleted => Ok(StatusCode::NO_CONTENT),
+        DeleteQueueOutcome::NotWaiting => Err((
+            StatusCode::CONFLICT,
+            "cannot delete queue item that is not in waiting state".to_string(),
+        )),
+        DeleteQueueOutcome::NotFound => Err((StatusCode::NOT_FOUND, "queue item not found".to_string())),
     }
 }
 
@@ -734,17 +754,13 @@ async fn patch_repo(
             "set proactive_enabled or shepherd_enabled".to_string(),
         ));
     }
-    let not_found = || (StatusCode::NOT_FOUND, "repository not found".to_string());
-    let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    if let Some(enabled) = req.proactive_enabled
-        && !state.db.set_repo_proactive(&owner, &repo, enabled).await.map_err(internal)?
-    {
-        return Err(not_found());
-    }
-    if let Some(enabled) = req.shepherd_enabled
-        && !state.db.set_repo_shepherd(&owner, &repo, enabled).await.map_err(internal)?
-    {
-        return Err(not_found());
+    let updated = state
+        .db
+        .update_repo_toggles(&owner, &repo, req.proactive_enabled, req.shepherd_enabled)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !updated {
+        return Err((StatusCode::NOT_FOUND, "repository not found".to_string()));
     }
     Ok(Json(serde_json::json!({
         "repo": format!("{owner}/{repo}"),

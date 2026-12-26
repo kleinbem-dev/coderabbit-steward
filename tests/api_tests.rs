@@ -152,3 +152,89 @@ async fn health_budget_queue_and_auth() {
     .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn review_requests_reject_empty_full_and_ambiguous_inputs_and_protect_triggered_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("api2.db").display());
+    let db = Db::connect(&db_url).await.unwrap();
+    db.upsert_repo("kleinbem", "demo", "public", 1, "main")
+        .await
+        .unwrap();
+
+    let router = build_router(
+        AppState {
+            db: db.clone(),
+            api_token: None,
+            trust_authentik_header: false,
+            webhook_secret: None,
+            ntfy: None,
+            revue: None,
+        },
+        None,
+    );
+
+    // Full review with no reviewable coverage files is rejected (422) instead of creating an empty row.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/reviews")
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"repo":"kleinbem/demo","full":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(db.list_queue(Some("kleinbem/demo")).await.unwrap().is_empty());
+
+    // Setting both pr and paths is rejected (400).
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/reviews")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"repo":"kleinbem/demo","pr":42,"paths":["src/lib.rs"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Triggered queue row cannot be deleted (409 Conflict).
+    let row = db
+        .enqueue_pr_if_absent("kleinbem/demo", 7, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db.mark_queue_triggered_if_waiting(row.id).await.unwrap());
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::delete(format!("/api/v1/queue/{}", row.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(db.list_active_queue("kleinbem/demo").await.unwrap().len(), 1);
+
+    // PATCH repo updates both toggles atomically.
+    let resp = router
+        .oneshot(
+            Request::patch("/api/v1/repo/kleinbem/demo")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"proactive_enabled":false,"shepherd_enabled":false}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let r = &db.list_repos().await.unwrap()[0];
+    assert_eq!((r.proactive_enabled, r.shepherd_enabled), (0, 0));
+}
