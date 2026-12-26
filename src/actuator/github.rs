@@ -49,6 +49,23 @@ pub struct GitHubActuator {
     installation_tokens: HashMap<String, CachedToken>,
 }
 
+fn build_repo_ref_url(base: &str, repo: &str, tail: &[&str], git_ref: &str) -> Result<reqwest::Url> {
+    let (owner, name) = repo
+        .split_once('/')
+        .with_context(|| format!("invalid repo name: {repo}"))?;
+    let mut url = reqwest::Url::parse(base).with_context(|| format!("invalid GitHub API base: {base}"))?;
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("GitHub API base cannot be a base: {base}"))?;
+        segs.pop_if_empty();
+        segs.extend(["repos", owner, name]);
+        segs.extend(tail);
+        segs.extend(git_ref.split('/'));
+    }
+    Ok(url)
+}
+
 impl GitHubActuator {
     pub fn new(config: Config) -> Result<Self> {
         let client = reqwest::Client::builder()
@@ -180,13 +197,15 @@ impl GitHubActuator {
         let app_token = self.installation_token_for_repo(repo).await?;
 
         // 1. Resolve current default-branch commit & tree SHA.
-        let ref_url = format!(
-            "{}/repos/{repo}/git/ref/heads/{default_branch}",
-            self.config.github_api_base
-        );
+        let ref_url = build_repo_ref_url(
+            &self.config.github_api_base,
+            repo,
+            &["git", "ref", "heads"],
+            default_branch,
+        )?;
         let ref_val: Value = self
             .client
-            .get(&ref_url)
+            .get(ref_url)
             .header(AUTHORIZATION, format!("Bearer {app_token}"))
             .header(USER_AGENT, "coderabbit-steward/0.1")
             .header("Accept", "application/vnd.github+json")
@@ -538,13 +557,16 @@ impl GitHubActuator {
         tree_ref: &str,
     ) -> Result<HashMap<String, String>> {
         let token = self.read_token_for_repo(repo).await?;
-        let tree_url = format!(
-            "{}/repos/{repo}/git/trees/{tree_ref}?recursive=1",
-            self.config.github_api_base
-        );
+        let mut tree_url = build_repo_ref_url(
+            &self.config.github_api_base,
+            repo,
+            &["git", "trees"],
+            tree_ref,
+        )?;
+        tree_url.query_pairs_mut().append_pair("recursive", "1");
         let tree_val: Value = self
             .client
-            .get(&tree_url)
+            .get(tree_url)
             .header(AUTHORIZATION, format!("Bearer {token}"))
             .header(USER_AGENT, "coderabbit-steward/0.1")
             .header("Accept", "application/vnd.github+json")
@@ -580,13 +602,15 @@ impl GitHubActuator {
         let mut blobs = HashMap::new();
         let mut stack: Vec<(String, String)> = vec![(String::new(), tree_ref.to_string())];
         while let Some((prefix, cur_ref)) = stack.pop() {
-            let url = format!(
-                "{}/repos/{repo}/git/trees/{cur_ref}",
-                self.config.github_api_base
-            );
+            let url = build_repo_ref_url(
+                &self.config.github_api_base,
+                repo,
+                &["git", "trees"],
+                &cur_ref,
+            )?;
             let val: Value = self
                 .client
-                .get(&url)
+                .get(url)
                 .header(AUTHORIZATION, format!("Bearer {token}"))
                 .header(USER_AGENT, "coderabbit-steward/0.1")
                 .header("Accept", "application/vnd.github+json")
@@ -625,30 +649,36 @@ impl GitHubActuator {
         Ok(blobs)
     }
 
-    /// Check whether a PR's head commit has a finished CodeRabbit check run.
-    pub async fn pr_coderabbit_outcome(&mut self, repo: &str, head_sha: &str) -> Result<Option<CheckRunOutcome>> {
+    /// Check whether a PR's head commit has a finished CodeRabbit check run (following pagination).
+    pub async fn pr_coderabbit_outcome(
+        &mut self,
+        repo: &str,
+        head_sha: &str,
+    ) -> Result<Option<CheckRunOutcome>> {
         let token = self.read_token_for_repo(repo).await?;
-        let url = format!(
-            "{}/repos/{repo}/commits/{head_sha}/check-runs?per_page=50",
+        let mut next = Some(format!(
+            "{}/repos/{repo}/commits/{head_sha}/check-runs?per_page=100",
             self.config.github_api_base
-        );
-        let resp: Value = self
-            .client
-            .get(&url)
-            .header(AUTHORIZATION, format!("Bearer {token}"))
-            .header(USER_AGENT, "coderabbit-steward/0.1")
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let runs = resp.get("check_runs").and_then(Value::as_array);
-        for cr in runs.into_iter().flatten() {
-            if let Ok(raw) = serde_json::to_string(cr)
-                && let Some(outcome) = parse_check_run(&raw)
-            {
-                return Ok(Some(outcome));
+        ));
+        while let Some(url) = next {
+            let resp = self
+                .client
+                .get(&url)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .header(USER_AGENT, "coderabbit-steward/0.1")
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await?
+                .error_for_status()?;
+            next = Self::parse_next_link(resp.headers());
+            let page: Value = resp.json().await?;
+            let runs = page.get("check_runs").and_then(Value::as_array);
+            for cr in runs.into_iter().flatten() {
+                if let Ok(raw) = serde_json::to_string(cr)
+                    && let Some(outcome) = parse_check_run(&raw)
+                {
+                    return Ok(Some(outcome));
+                }
             }
         }
         Ok(None)
