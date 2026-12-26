@@ -153,11 +153,12 @@ pub fn apply_commit_changes(
             CommitVerdict::Unreviewed { at } => {
                 if let Some(existing) = map.get_mut(&ch.path)
                     && !existing.excluded
-                    && existing.unreviewed_lines == 0
                     && ch.blob_sha.is_some()
                     && existing.reviewed_blob == ch.blob_sha
                 {
                     existing.current_blob = ch.blob_sha.clone();
+                    existing.unreviewed_lines = 0;
+                    existing.unreviewed_since = None;
                     continue;
                 }
                 let entry = map

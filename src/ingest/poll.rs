@@ -287,23 +287,24 @@ impl GitHubPoller {
                         continue;
                     }
                     let branch = repo.default_branch.as_deref().unwrap_or("main");
+                    let is_fork = repo.fork.unwrap_or(false);
                     self.db
-                        .upsert_repo(
+                        .upsert_repo_with_fork(
                             &repo.owner.login,
                             &repo.name,
                             "public",
                             repo.stargazers_count,
                             branch,
+                            is_fork,
                         )
                         .await?;
-                    if repo.fork.unwrap_or(false) {
+                    if is_fork {
                         let (o, n) = (repo.owner.login.as_str(), repo.name.as_str());
-                        let parent = if self.db.fork_parent_missing(o, n).await? {
-                            self.fetch_fork_parent(o, n, &token).await
-                        } else {
-                            None
-                        };
-                        self.db.set_repo_fork(o, n, parent.as_deref()).await?;
+                        if self.db.fork_parent_missing(o, n).await?
+                            && let Some(parent) = self.fetch_fork_parent(o, n, &token).await
+                        {
+                            self.db.set_repo_fork(o, n, Some(&parent)).await?;
+                        }
                     }
                 }
             }
@@ -796,7 +797,8 @@ impl GitHubPoller {
             existing.into_iter().map(|f| (f.path.clone(), f)).collect();
 
         // First scan: require a complete default-branch tree before advancing any cursor.
-        let mut backfilled_blobs = false;
+        let mut backfilled_blobs: Vec<(String, String)> = Vec::new();
+        let mut dirty_paths: HashSet<String> = HashSet::new();
         let initial_tree_blobs: Option<HashMap<String, String>> = if cursor.is_none() {
             let blobs = self
                 .fetch_full_tree_blobs(repo, default_branch, token)
@@ -821,6 +823,7 @@ impl GitHubPoller {
                 if entry.current_blob.is_none() {
                     entry.current_blob = Some(blob.clone());
                 }
+                dirty_paths.insert(path.clone());
             }
             Some(blobs)
         } else {
@@ -833,7 +836,7 @@ impl GitHubPoller {
                         && let Some(blob) = cursor_blobs.get(path)
                     {
                         entry.current_blob = Some(blob.clone());
-                        backfilled_blobs = true;
+                        backfilled_blobs.push((path.clone(), blob.clone()));
                     }
                 }
             }
@@ -872,12 +875,9 @@ impl GitHubPoller {
                     let Some((cmp_val, etag)) =
                         self.get_with_deferred_etag(&cmp_url, token).await?
                     else {
-                        if backfilled_blobs {
-                            let upserts: Vec<FileCoverageState> = map.into_values().collect();
-                            self.db
-                                .commit_coverage_batch(repo, &[], &upserts, None)
-                                .await?;
-                        }
+                        self.db
+                            .backfill_current_blobs(repo, &backfilled_blobs)
+                            .await?;
                         return Ok(());
                     };
                     let shas = cmp_val
@@ -899,12 +899,9 @@ impl GitHubPoller {
             };
 
         if commit_shas.is_empty() && cursor.is_some() {
-            if backfilled_blobs {
-                let upserts: Vec<FileCoverageState> = map.into_values().collect();
-                self.db
-                    .commit_coverage_batch(repo, &[], &upserts, None)
-                    .await?;
-            }
+            self.db
+                .backfill_current_blobs(repo, &backfilled_blobs)
+                .await?;
             if let Some(etag) = pending_etag {
                 self.db.set_etag(&etag_url, &etag).await?;
             }
@@ -1002,6 +999,11 @@ impl GitHubPoller {
                 CommitVerdict::Unreviewed { at: commit_ts }
             };
 
+            for ch in &changes {
+                if !ch.removed {
+                    dirty_paths.insert(ch.path.clone());
+                }
+            }
             apply_commit_changes(&mut map, &changes, &verdict);
             last_sha = Some(sha.clone());
         }
@@ -1058,6 +1060,9 @@ impl GitHubPoller {
                                 })
                             })
                             .collect();
+                        for ch in &matching {
+                            dirty_paths.insert(ch.path.clone());
+                        }
                         apply_commit_changes(
                             &mut map,
                             &matching,
@@ -1075,11 +1080,17 @@ impl GitHubPoller {
             return Ok(());
         }
 
+        self.db
+            .backfill_current_blobs(repo, &backfilled_blobs)
+            .await?;
         let deleted: Vec<String> = removed_paths
             .into_iter()
             .filter(|p| !map.contains_key(p))
             .collect();
-        let upserts: Vec<FileCoverageState> = map.into_values().collect();
+        let upserts: Vec<FileCoverageState> = map
+            .into_values()
+            .filter(|f| dirty_paths.contains(&f.path))
+            .collect();
         self.db
             .commit_coverage_batch(repo, &deleted, &upserts, last_sha.as_deref())
             .await?;

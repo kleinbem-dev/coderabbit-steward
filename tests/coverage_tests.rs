@@ -370,4 +370,30 @@ fn proactive_review_reconciles_with_live_blobs_across_migration_and_poller_lag()
         &CommitVerdict::Unreviewed { at: t1 },
     );
     assert_eq!(map.get("src/lib.rs").unwrap().unreviewed_lines, 0);
+
+    // 3. File moves blob_b -> blob_c (unreviewed) -> reverted back to blob_b:
+    // backlog must clear instead of scheduling an empty proactive review.
+    apply_commit_changes(
+        &mut map,
+        &[CommitFileChange {
+            path: "src/lib.rs".into(),
+            blob_sha: Some("blob_c".into()),
+            lines_changed: 20,
+            removed: false,
+        }],
+        &CommitVerdict::Unreviewed { at: t1 },
+    );
+    assert_eq!(map.get("src/lib.rs").unwrap().unreviewed_lines, 20);
+    apply_commit_changes(
+        &mut map,
+        &[CommitFileChange {
+            path: "src/lib.rs".into(),
+            blob_sha: Some("blob_b".into()),
+            lines_changed: 20,
+            removed: false,
+        }],
+        &CommitVerdict::Unreviewed { at: t1 },
+    );
+    assert_eq!(map.get("src/lib.rs").unwrap().unreviewed_lines, 0);
+    assert!(map.get("src/lib.rs").unwrap().unreviewed_since.is_none());
 }

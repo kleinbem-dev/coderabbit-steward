@@ -185,14 +185,34 @@ impl Db {
         stars: i64,
         default_branch: &str,
     ) -> Result<()> {
+        self.upsert_repo_with_fork(owner, name, visibility, stars, default_branch, false)
+            .await
+    }
+
+    /// Upsert a tracked repository, atomically applying the initial fork opt-out when `is_fork` is
+    /// true so a concurrent scheduler tick can never observe a newly discovered fork as enabled.
+    pub async fn upsert_repo_with_fork(
+        &self,
+        owner: &str,
+        name: &str,
+        visibility: &str,
+        stars: i64,
+        default_branch: &str,
+        is_fork: bool,
+    ) -> Result<()> {
         let now = now_rfc3339();
+        let fork_flag = if is_fork { 1i64 } else { 0i64 };
+        let initial_enabled = if is_fork { 0i64 } else { 1i64 };
         sqlx::query(
-            "INSERT INTO repos (owner, name, visibility, stars, default_branch, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO repos (owner, name, visibility, stars, default_branch, proactive_enabled, shepherd_enabled, is_fork, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)
              ON CONFLICT(owner, name) DO UPDATE SET
                visibility = excluded.visibility,
                stars = excluded.stars,
                default_branch = excluded.default_branch,
+               proactive_enabled = CASE WHEN repos.is_fork = 0 AND excluded.is_fork = 1 THEN 0 ELSE repos.proactive_enabled END,
+               shepherd_enabled = CASE WHEN repos.is_fork = 0 AND excluded.is_fork = 1 THEN 0 ELSE repos.shepherd_enabled END,
+               is_fork = CASE WHEN excluded.is_fork = 1 THEN 1 ELSE repos.is_fork END,
                updated_at = excluded.updated_at",
         )
         .bind(owner)
@@ -200,6 +220,8 @@ impl Db {
         .bind(visibility)
         .bind(stars)
         .bind(default_branch)
+        .bind(initial_enabled)
+        .bind(fork_flag)
         .bind(&now)
         .execute(&self.pool)
         .await?;
@@ -1338,6 +1360,33 @@ impl Db {
             .bind(path)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    /// Fill missing `current_blob` values on existing rows without touching review fields or
+    /// recreating rows deleted while the scan was in flight.
+    pub async fn backfill_current_blobs(
+        &self,
+        repo: &str,
+        entries: &[(String, String)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.coverage_lock.lock().await;
+        let mut tx = self.pool.begin().await?;
+        for (path, blob) in entries {
+            sqlx::query(
+                "UPDATE file_coverage SET current_blob = ?1
+                 WHERE repo = ?2 AND path = ?3 AND current_blob IS NULL",
+            )
+            .bind(blob)
+            .bind(repo)
+            .bind(path)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 

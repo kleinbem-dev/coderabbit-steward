@@ -418,7 +418,6 @@ async fn check_run_observation_transitions_once_from_in_progress_to_completed() 
         .unwrap();
     assert!(!third);
 }
-
 #[tokio::test]
 async fn apply_proactive_coverage_rejects_stale_tree_when_cursor_advanced() {
     use coderabbit_steward::coverage::CommitFileChange;
@@ -475,4 +474,70 @@ async fn apply_proactive_coverage_rejects_stale_tree_when_cursor_advanced() {
     assert!(applied_c);
     let row_c = db.list_file_coverage(repo).await.unwrap().pop().unwrap();
     assert_eq!(row_c.unreviewed_lines, 0);
+}
+
+#[tokio::test]
+async fn fork_upsert_applies_opt_out_atomically_and_backfill_preserves_reviewed_rows() {
+    let (_dir, db) = test_db().await;
+
+    // Newly discovered fork starts opted out immediately and reports fork_parent_missing = true.
+    db.upsert_repo_with_fork("kleinbem", "forked", "public", 0, "main", true)
+        .await
+        .unwrap();
+    let repo = &db.list_repos().await.unwrap()[0];
+    assert_eq!(repo.is_fork, 1);
+    assert_eq!(repo.proactive_enabled, 0);
+    assert_eq!(repo.shepherd_enabled, 0);
+    assert!(db.fork_parent_missing("kleinbem", "forked").await.unwrap());
+
+    // backfill_current_blobs fills NULL current_blob without overwriting reviewed fields or recreating deleted rows.
+    db.upsert_file_coverage(
+        "kleinbem/forked",
+        &FileCoverageState {
+            path: "src/a.rs".into(),
+            reviewed_blob: Some("b_new".into()),
+            current_blob: Some("b_new".into()),
+            reviewed_commit: Some("c_new".into()),
+            by: Some("proactive".into()),
+            unreviewed_lines: 0,
+            unreviewed_since: None,
+            excluded: false,
+        },
+    )
+    .await
+    .unwrap();
+    db.upsert_file_coverage(
+        "kleinbem/forked",
+        &FileCoverageState {
+            path: "src/b.rs".into(),
+            reviewed_blob: None,
+            current_blob: None,
+            reviewed_commit: None,
+            by: None,
+            unreviewed_lines: 5,
+            unreviewed_since: Some("2026-11-22T10:00:00Z".into()),
+            excluded: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    db.backfill_current_blobs(
+        "kleinbem/forked",
+        &[
+            ("src/a.rs".into(), "b_old".into()),
+            ("src/b.rs".into(), "b_filled".into()),
+            ("src/deleted.rs".into(), "b_del".into()),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let rows = db.list_file_coverage("kleinbem/forked").await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let a = rows.iter().find(|r| r.path == "src/a.rs").unwrap();
+    assert_eq!(a.current_blob.as_deref(), Some("b_new"));
+    assert_eq!(a.unreviewed_lines, 0);
+    let b = rows.iter().find(|r| r.path == "src/b.rs").unwrap();
+    assert_eq!(b.current_blob.as_deref(), Some("b_filled"));
 }
