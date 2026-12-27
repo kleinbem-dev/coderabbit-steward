@@ -32,19 +32,26 @@ let
       ../web/vite.config.ts
       ../web/src
       ../web/static
+      ../web/test
     ];
   };
 
-  # Git dependencies are locked as git+ssh URLs, which need a key to fetch.
-  # Fetch the same commit over https instead and `npm pack` it, as npm does
-  # for a git dependency: only the package's `files` end up in node_modules.
+  # Git dependencies in package-lock.json can be locked as git+ssh or git+https.
+  # Fetch the pinned commit over https and `npm pack` it, as npm does for a git
+  # dependency: only the package's `files` end up in node_modules.
+  gitPrefixes = [
+    "git+ssh://git@github.com/"
+    "git+https://github.com/"
+  ];
+  isGitHubGit = url: lib.any (pfx: lib.hasPrefix pfx url) gitPrefixes;
+  stripGitPrefix = url: lib.foldl' (acc: pfx: lib.removePrefix pfx acc) url gitPrefixes;
   gitPackages = lib.filterAttrs (
-    _: p: lib.hasPrefix "git+ssh://git@github.com/" (p.resolved or "")
+    _: p: isGitHubGit (p.resolved or "")
   ) (lib.importJSON ../web/package-lock.json).packages;
   gitSource =
     p:
     let
-      parts = lib.splitString "#" (lib.removePrefix "git+ssh://git@github.com/" p.resolved);
+      parts = lib.splitString "#" (stripGitPrefix p.resolved);
       repo = lib.removeSuffix ".git" (lib.head parts);
     in
     runCommand "${baseNameOf repo}-${lib.last parts}.tgz"
@@ -83,6 +90,7 @@ let
     doCheck = true;
     checkPhase = ''
       runHook preCheck
+      npm test
       npm run check
       runHook postCheck
     '';

@@ -60,20 +60,20 @@
 	}
 </script>
 
-<div class="min-h-screen bg-[var(--bg)] text-[var(--fg)]">
-	<header class="border-b border-[var(--border)] px-6 py-3 flex items-center justify-between">
+<div class="min-h-screen bg-bg text-fg">
+	<header class="border-b border-line px-6 py-3 flex items-center justify-between">
 		<div class="flex items-center gap-6">
-			<a href="/" class="font-semibold tracking-tight text-base">coderabbit-steward</a>
-			<nav class="flex items-center gap-4 text-sm text-[var(--fg-muted)]">
-				<a href="/" class:font-medium={page.url.pathname === '/'}>Fleet</a>
-				<a href="/findings" class:font-medium={page.url.pathname === '/findings'}>Findings</a>
-				<a href="/settings" class:font-medium={page.url.pathname === '/settings'}>Settings</a>
+			<a href="/" class="font-semibold tracking-tight text-base text-heading">coderabbit-steward</a>
+			<nav class="flex items-center gap-4 text-sm text-muted">
+				<a href="/" class="hover:text-fg" class:font-medium={page.url.pathname === '/'} class:text-fg={page.url.pathname === '/'}>Fleet</a>
+				<a href="/findings" class="hover:text-fg" class:font-medium={page.url.pathname === '/findings'} class:text-fg={page.url.pathname === '/findings'}>Findings</a>
+				<a href="/settings" class="hover:text-fg" class:font-medium={page.url.pathname === '/settings'} class:text-fg={page.url.pathname === '/settings'}>Settings</a>
 			</nav>
 		</div>
-		<div class="flex items-center gap-3 text-xs text-[var(--fg-muted)]">
+		<div class="flex items-center gap-3 text-xs text-muted">
 			<button
 				type="button"
-				class="px-2 py-1 rounded border border-[var(--border)] hover:text-[var(--fg)]"
+				class="px-2 py-1 rounded border border-line hover:text-fg hover:bg-surface-high"
 				onclick={toggleTokenEditor}
 			>
 				{savedToken ? 'API Token ✓' : 'API Token'}
@@ -83,7 +83,7 @@
 	</header>
 
 	{#if showToken}
-		<div class="border-b border-[var(--border)] px-6 py-3">
+		<div class="border-b border-line px-6 py-3 bg-surface">
 			<form class="max-w-6xl mx-auto flex flex-wrap items-center gap-2 text-sm" onsubmit={saveToken}>
 				<input
 					type="password"
@@ -91,17 +91,17 @@
 					placeholder="CR_STEWARD_API_TOKEN"
 					aria-label="API Bearer Token"
 					autocomplete="off"
-					class="flex-1 min-w-64 px-2.5 py-1 rounded border border-[var(--border)] bg-transparent"
+					class="flex-1 min-w-64 px-2.5 py-1 rounded border border-line bg-bg text-fg"
 				/>
-				<button type="submit" class="px-3 py-1 rounded border border-[var(--border)]">Save</button>
+				<button type="submit" class="px-3 py-1 rounded border border-line hover:bg-surface-high">Save</button>
 				{#if savedToken}
-					<button type="button" class="px-3 py-1 rounded border border-[var(--border)]" onclick={clearToken}>
+					<button type="button" class="px-3 py-1 rounded border border-line hover:bg-surface-high" onclick={clearToken}>
 						Clear
 					</button>
 				{/if}
 			</form>
 			{#if tokenError}
-				<p class="max-w-6xl mx-auto mt-2 text-xs text-red-500">{tokenError}</p>
+				<p role="alert" class="max-w-6xl mx-auto mt-2 text-xs text-status-danger">{tokenError}</p>
 			{/if}
 		</div>
 	{/if}
