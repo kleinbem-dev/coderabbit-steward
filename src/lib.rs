@@ -8,5 +8,6 @@ pub mod db;
 pub mod findings;
 pub mod ingest;
 pub mod parse;
+pub mod reconcile;
 pub mod scheduler;
 pub mod synthetic;

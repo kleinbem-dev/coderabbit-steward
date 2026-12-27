@@ -916,7 +916,51 @@ impl GitHubActuator {
         Ok(())
     }
 
+    /// Recover an existing `cr-findings` issue number from GitHub (ignoring PRs), preferring an
+    /// open `"CodeRabbit findings"` issue, then a closed `"CodeRabbit findings"` issue, then any
+    /// issue carrying the `cr-findings` label.
+    pub async fn find_findings_issue(&mut self, repo: &str) -> Result<Option<i64>> {
+        let token = self.installation_token_for_repo(repo).await?;
+        self.find_findings_issue_with_token(repo, &token).await
+    }
+
+    async fn find_findings_issue_with_token(
+        &self,
+        repo: &str,
+        token: &str,
+    ) -> Result<Option<i64>> {
+        let url = format!(
+            "{}/repos/{repo}/issues?labels=cr-findings&state=all&sort=created&direction=desc&per_page=100",
+            self.config.github_api_base
+        );
+        let items = self.get_paginated_array(&url, token).await?;
+        let mut best: Option<(u8, i64)> = None;
+        for item in &items {
+            if item.get("pull_request").is_some() {
+                continue;
+            }
+            let Some(num) = item.get("number").and_then(Value::as_i64) else {
+                continue;
+            };
+            let is_open = item.get("state").and_then(Value::as_str) == Some("open");
+            let is_canonical_title =
+                item.get("title").and_then(Value::as_str) == Some("CodeRabbit findings");
+            let rank = match (is_canonical_title, is_open) {
+                (true, true) => 4,
+                (true, false) => 3,
+                (false, true) => 2,
+                (false, false) => 1,
+            };
+            if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+                best = Some((rank, num));
+            }
+        }
+        Ok(best.map(|(_, num)| num))
+    }
+
     /// Create, update, or close the rolling `CodeRabbit findings` (`cr-findings`) issue for a repo.
+    /// When `existing_issue` is `None`, recovers any existing `cr-findings` issue from GitHub first
+    /// so a failed DB save after issue creation cannot produce a duplicate.
     pub async fn sync_findings_issue(
         &mut self,
         repo: &str,
@@ -925,7 +969,11 @@ impl GitHubActuator {
         has_open_findings: bool,
     ) -> Result<Option<i64>> {
         let token = self.installation_token_for_repo(repo).await?;
-        if let Some(num) = existing_issue {
+        let target_issue = match existing_issue {
+            Some(num) => Some(num),
+            None => self.find_findings_issue_with_token(repo, &token).await?,
+        };
+        if let Some(num) = target_issue {
             let url = format!("{}/repos/{repo}/issues/{num}", self.config.github_api_base);
             let state = if has_open_findings { "open" } else { "closed" };
             self.client
