@@ -87,6 +87,10 @@ pub struct RepoRow {
     pub shepherd_enabled: i64,
     pub is_fork: i64,
     pub fork_parent: Option<String>,
+    #[serde(default)]
+    pub findings_issue_number: Option<i64>,
+    #[serde(default)]
+    pub findings_issue_sync_pending: i64,
     pub updated_at: String,
 }
 

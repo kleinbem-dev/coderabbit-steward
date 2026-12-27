@@ -509,6 +509,18 @@ impl Db {
     }
 
     pub async fn get_findings_issue_number(&self, repo: &str) -> Result<Option<i64>> {
+        if let Some((owner, name)) = repo.split_once('/') {
+            let repo_issue: Option<Option<i64>> = sqlx::query_scalar(
+                "SELECT findings_issue_number FROM repos WHERE owner = ?1 AND name = ?2",
+            )
+            .bind(owner)
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(Some(num)) = repo_issue {
+                return Ok(Some(num));
+            }
+        }
         let num = sqlx::query_scalar(
             "SELECT issue_number FROM findings WHERE repo = ?1 AND issue_number IS NOT NULL ORDER BY id DESC LIMIT 1",
         )
@@ -519,11 +531,96 @@ impl Db {
     }
 
     pub async fn set_findings_issue_number(&self, repo: &str, issue_number: i64) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        if let Some((owner, name)) = repo.split_once('/') {
+            sqlx::query(
+                "UPDATE repos SET findings_issue_number = ?1 WHERE owner = ?2 AND name = ?3",
+            )
+            .bind(issue_number)
+            .bind(owner)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query("UPDATE findings SET issue_number = ?1 WHERE repo = ?2")
             .bind(issue_number)
             .bind(repo)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Record that the repository's `cr-findings` issue needs to be synchronised, incrementing the
+    /// dirty generation counter so concurrent updates cannot clear newer pending work.
+    pub async fn mark_findings_issue_sync_pending(&self, repo: &str) -> Result<i64> {
+        let Some((owner, name)) = repo.split_once('/') else {
+            return Ok(0);
+        };
+        let generation: Option<i64> = sqlx::query_scalar(
+            "UPDATE repos
+             SET findings_issue_sync_pending = findings_issue_sync_pending + 1
+             WHERE owner = ?1 AND name = ?2
+             RETURNING findings_issue_sync_pending",
+        )
+        .bind(owner)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(generation.unwrap_or(0))
+    }
+
+    pub async fn get_findings_issue_sync_pending(&self, repo: &str) -> Result<i64> {
+        let Some((owner, name)) = repo.split_once('/') else {
+            return Ok(0);
+        };
+        let generation: Option<i64> = sqlx::query_scalar(
+            "SELECT findings_issue_sync_pending FROM repos WHERE owner = ?1 AND name = ?2",
+        )
+        .bind(owner)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(generation.unwrap_or(0))
+    }
+
+    /// Persist a synced findings-issue number and clear the pending flag only if no newer sync was
+    /// queued while the GitHub request was in flight.
+    pub async fn complete_findings_issue_sync(
+        &self,
+        repo: &str,
+        expected_gen: i64,
+        issue_number: Option<i64>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        if let Some((owner, name)) = repo.split_once('/') {
+            sqlx::query(
+                "UPDATE repos
+                 SET findings_issue_number = COALESCE(?1, findings_issue_number),
+                     findings_issue_sync_pending = CASE
+                         WHEN findings_issue_sync_pending = ?2 THEN 0
+                         ELSE findings_issue_sync_pending
+                     END
+                 WHERE owner = ?3 AND name = ?4",
+            )
+            .bind(issue_number)
+            .bind(expected_gen)
+            .bind(owner)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(num) = issue_number {
+            sqlx::query(
+                "UPDATE findings SET issue_number = ?1
+                 WHERE repo = ?2 AND (issue_number IS NULL OR issue_number != ?1)",
+            )
+            .bind(num)
+            .bind(repo)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 }

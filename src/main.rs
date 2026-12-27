@@ -9,9 +9,10 @@ use coderabbit_steward::budget::BudgetSnapshot;
 use coderabbit_steward::client::{ApiClient, resolve_api_token};
 use coderabbit_steward::config::{Config, Mode, resolve_web_dir};
 use coderabbit_steward::db::Db;
-use coderabbit_steward::findings::{FINDING_STATUSES, render_findings_issue_body};
+use coderabbit_steward::findings::FINDING_STATUSES;
 use coderabbit_steward::ingest::poll::GitHubPoller;
 use coderabbit_steward::parse::check_run::CheckRunOutcome;
+use coderabbit_steward::reconcile::sync_repo_findings_issue;
 use coderabbit_steward::scheduler::{QueueCandidate, RepoScheduleInput, ScheduledAction, decide};
 use coderabbit_steward::synthetic::{batch_from_paths, select_proactive_batch};
 use jiff::tz::TimeZone;
@@ -557,24 +558,7 @@ async fn run_scheduler_tick(
                         continue;
                     }
 
-                    if let (Ok(all_findings), Ok(existing_issue)) = (
-                        db.list_findings(Some(&full), None).await,
-                        db.get_findings_issue_number(&full).await,
-                    ) {
-                        let open_findings: Vec<_> = all_findings
-                            .into_iter()
-                            .filter(|f| matches!(f.status.as_str(), "new" | "real" | "needs-martin"))
-                            .collect();
-                        let issue_body = render_findings_issue_body(&full, &open_findings);
-                        if let Ok(Some(num)) = actuator
-                            .sync_findings_issue(&full, existing_issue, &issue_body, !open_findings.is_empty())
-                            .await
-                        {
-                            let _ = db.set_findings_issue_number(&full, num).await;
-                        }
-                    } else {
-                        warn!(repo = %full, "skipping findings-issue sync after DB read error");
-                    }
+                    db.mark_findings_issue_sync_pending(&full).await?;
                     let comment = format!(
                         "CodeRabbit finished reviewing this proactive batch ({} finding(s) recorded). Closing synthetic PR and cleaning up `review/**` branches.",
                         parsed.len()
@@ -618,6 +602,11 @@ async fn run_scheduler_tick(
                     }
                 }
             }
+        }
+
+        // Retry any pending findings-issue sync independently of review_runs completion.
+        if let Err(err) = sync_repo_findings_issue(db, actuator, &full).await {
+            warn!(repo = %full, error = %err, "failed to synchronise findings issue; will retry on next tick");
         }
 
         // Read queue before budget ledger (reverse of webhook write order: ledger then queue)

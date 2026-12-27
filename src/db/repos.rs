@@ -65,7 +65,7 @@ impl Db {
 
     pub async fn list_repos(&self) -> Result<Vec<RepoRow>> {
         let rows = sqlx::query_as::<_, RepoRow>(
-            "SELECT id, owner, name, visibility, stars, default_branch, has_coderabbit, file_cap, proactive_enabled, shepherd_enabled, is_fork, fork_parent, updated_at
+            "SELECT id, owner, name, visibility, stars, default_branch, has_coderabbit, file_cap, proactive_enabled, shepherd_enabled, is_fork, fork_parent, findings_issue_number, findings_issue_sync_pending, updated_at
              FROM repos ORDER BY owner, name",
         )
         .fetch_all(&self.pool)
