@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use jiff::{SignedDuration, Timestamp};
 
-use super::types::{Db, DeleteQueueOutcome, QueueRow, ReviewRunRow, now_rfc3339};
+use super::types::{Db, DeleteQueueOutcome, ProactiveCleanupState, QueueRow, ReviewRunRow, now_rfc3339};
 
 impl Db {
     pub async fn enqueue_review(
@@ -332,20 +332,213 @@ impl Db {
         Ok(id)
     }
 
+    /// Persist an opening intent with deterministic unique `review/**` branch names before calling
+    /// GitHub so a crash or DB failure after remote creation can correlate and resume or clean up.
+    pub async fn begin_proactive_run_intent(
+        &self,
+        repo: &str,
+        area: &str,
+        queue_id: Option<i64>,
+    ) -> Result<ReviewRunRow> {
+        let now_ts = Timestamp::now();
+        let now = now_ts.to_string();
+        let safe_area: String = {
+            let s: String = area
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            if s.is_empty() {
+                "root".to_string()
+            } else {
+                s
+            }
+        };
+
+        let mut tx = self.pool.begin().await?;
+        let id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO review_runs (repo, pr_number, head_sha, kind, started_at, state, queue_id)
+             VALUES (?1, 0, '', 'proactive', ?2, 'opening', ?3) RETURNING id",
+        )
+        .bind(repo)
+        .bind(&now)
+        .bind(queue_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let ts = now_ts.as_second();
+        let base_branch = format!("review/{safe_area}-{ts}-r{id}/base");
+        let head_branch = format!("review/{safe_area}-{ts}-r{id}/all");
+        let branch_meta = format!("branches:{base_branch}|{head_branch}");
+
+        sqlx::query(
+            "UPDATE review_runs
+             SET base_branch = ?1, head_branch = ?2, outcome = ?3
+             WHERE id = ?4",
+        )
+        .bind(&base_branch)
+        .bind(&head_branch)
+        .bind(&branch_meta)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+        let row = sqlx::query_as::<_, ReviewRunRow>(
+            "SELECT id, repo, pr_number, head_sha, kind, started_at, finished_at, outcome, state, base_branch, head_branch, queue_id, cleanup_json
+             FROM review_runs WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// Promote an `opening` proactive intent to `open` with its GitHub PR number and head SHA,
+    /// consuming its originating queue item in the same transaction.
+    pub async fn activate_proactive_run_and_consume_queue(
+        &self,
+        run_id: i64,
+        pr_number: i64,
+        head_sha: &str,
+        queue_id: Option<i64>,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE review_runs
+             SET pr_number = ?1, head_sha = ?2, state = 'open'
+             WHERE id = ?3 AND finished_at IS NULL",
+        )
+        .bind(pr_number)
+        .bind(head_sha)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(qid) = queue_id {
+            sqlx::query("UPDATE queue SET state = 'done', updated_at = ?1 WHERE id = ?2")
+                .bind(&now)
+                .bind(qid)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Transition an open or opening proactive run into retryable cleanup state.
+    pub async fn begin_proactive_cleanup(
+        &self,
+        run_id: i64,
+        pr_number: Option<i64>,
+        cleanup: &ProactiveCleanupState,
+    ) -> Result<()> {
+        let json = serde_json::to_string(cleanup)?;
+        sqlx::query(
+            "UPDATE review_runs
+             SET state = 'cleanup',
+                 cleanup_json = ?1,
+                 pr_number = COALESCE(?2, pr_number)
+             WHERE id = ?3 AND finished_at IS NULL",
+        )
+        .bind(&json)
+        .bind(pr_number)
+        .bind(run_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Persist intermediate step progress for a proactive run currently in cleanup.
+    pub async fn update_proactive_cleanup(
+        &self,
+        run_id: i64,
+        cleanup: &ProactiveCleanupState,
+    ) -> Result<()> {
+        let json = serde_json::to_string(cleanup)?;
+        sqlx::query(
+            "UPDATE review_runs SET cleanup_json = ?1 WHERE id = ?2 AND finished_at IS NULL",
+        )
+        .bind(&json)
+        .bind(run_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Finish a failed opening intent and release or fail its originating triggered queue row in
+    /// one transaction.
+    pub async fn finish_failed_opening_run(
+        &self,
+        run_id: i64,
+        outcome: &str,
+        queue_id: Option<i64>,
+        queue_state: &str,
+        not_before: Option<&str>,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE review_runs
+             SET finished_at = ?1, outcome = ?2, state = 'finished', cleanup_json = NULL
+             WHERE id = ?3",
+        )
+        .bind(&now)
+        .bind(outcome)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(qid) = queue_id {
+            if let Some(nb) = not_before {
+                sqlx::query(
+                    "UPDATE queue SET state = ?1, not_before = ?2, updated_at = ?3
+                     WHERE id = ?4 AND state = 'triggered'",
+                )
+                .bind(queue_state)
+                .bind(nb)
+                .bind(&now)
+                .bind(qid)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE queue SET state = ?1, updated_at = ?2
+                     WHERE id = ?3 AND state = 'triggered'",
+                )
+                .bind(queue_state)
+                .bind(&now)
+                .bind(qid)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn finish_review_run(&self, id: i64, outcome: &str) -> Result<()> {
         let now = now_rfc3339();
-        sqlx::query("UPDATE review_runs SET finished_at = ?1, outcome = ?2 WHERE id = ?3")
-            .bind(&now)
-            .bind(outcome)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE review_runs
+             SET finished_at = ?1, outcome = ?2, state = 'finished', cleanup_json = NULL
+             WHERE id = ?3",
+        )
+        .bind(&now)
+        .bind(outcome)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     pub async fn list_open_proactive_runs(&self, repo: &str) -> Result<Vec<ReviewRunRow>> {
         let rows = sqlx::query_as::<_, ReviewRunRow>(
-            "SELECT id, repo, pr_number, head_sha, kind, started_at, finished_at, outcome
+            "SELECT id, repo, pr_number, head_sha, kind, started_at, finished_at, outcome, state, base_branch, head_branch, queue_id, cleanup_json
              FROM review_runs
              WHERE repo = ?1 AND kind = 'proactive' AND finished_at IS NULL
              ORDER BY id ASC",
@@ -371,7 +564,8 @@ impl Db {
             Some(r) => {
                 sqlx::query_scalar(
                     "SELECT COUNT(*) FROM review_runs
-                     WHERE repo = ?1 AND kind = 'proactive' AND started_at >= ?2",
+                     WHERE repo = ?1 AND kind = 'proactive' AND started_at >= ?2
+                       AND COALESCE(outcome, '') != 'open_failed'",
                 )
                 .bind(r)
                 .bind(&cutoff)
@@ -381,7 +575,8 @@ impl Db {
             None => {
                 sqlx::query_scalar(
                     "SELECT COUNT(*) FROM review_runs
-                     WHERE kind = 'proactive' AND started_at >= ?1",
+                     WHERE kind = 'proactive' AND started_at >= ?1
+                       AND COALESCE(outcome, '') != 'open_failed'",
                 )
                 .bind(&cutoff)
                 .fetch_one(&self.pool)

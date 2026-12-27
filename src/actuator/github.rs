@@ -22,6 +22,22 @@ pub struct OpenedProactivePr {
     pub head_branch: String,
 }
 
+#[derive(Debug)]
+pub struct OpenProactivePrError {
+    pub error: anyhow::Error,
+    /// True once the request reached ref/PR creation on GitHub, so recovery must probe remote
+    /// state before releasing the opening intent.
+    pub remote_touched: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSyntheticPr {
+    pub pr_number: u64,
+    pub head_sha: String,
+    pub is_closed: bool,
+    pub labels: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct AppClaims {
     iat: i64,
@@ -201,13 +217,49 @@ impl GitHubActuator {
         default_branch: &str,
         batch: &ProactiveBatch,
     ) -> Result<OpenedProactivePr> {
+        let safe_area: String = batch
+            .area
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect();
+        let ts = Timestamp::now().as_second();
+        let base_branch = format!("review/{safe_area}-{ts}/base");
+        let head_branch = format!("review/{safe_area}-{ts}/all");
+        self.open_proactive_pr_with_branches(repo, default_branch, batch, &base_branch, &head_branch)
+            .await
+            .map_err(|err| err.error)
+    }
+
+    /// Open a proactive synthetic review PR using caller-supplied (pre-persisted) branch names so
+    /// crashes or DB write failures after remote creation can correlate and resume or clean up.
+    pub async fn open_proactive_pr_with_branches(
+        &mut self,
+        repo: &str,
+        default_branch: &str,
+        batch: &ProactiveBatch,
+        base_branch: &str,
+        head_branch: &str,
+    ) -> std::result::Result<OpenedProactivePr, OpenProactivePrError> {
+        let pre_err = |error: anyhow::Error| OpenProactivePrError {
+            error,
+            remote_touched: false,
+        };
+        let post_err = |error: anyhow::Error| OpenProactivePrError {
+            error,
+            remote_touched: true,
+        };
+
         let user_token = self
             .config
             .github_user_token
             .as_deref()
-            .context("CR_STEWARD_USER_TOKEN not configured; cannot open proactive PR")?
+            .context("CR_STEWARD_USER_TOKEN not configured; cannot open proactive PR")
+            .map_err(pre_err)?
             .to_string();
-        let app_token = self.installation_token_for_repo(repo).await?;
+        let app_token = self
+            .installation_token_for_repo(repo)
+            .await
+            .map_err(pre_err)?;
 
         // 1. Resolve current default-branch commit & tree SHA.
         let ref_url = build_repo_ref_url(
@@ -215,7 +267,8 @@ impl GitHubActuator {
             repo,
             &["git", "ref", "heads"],
             default_branch,
-        )?;
+        )
+        .map_err(pre_err)?;
         let ref_val: Value = self
             .client
             .get(ref_url)
@@ -223,15 +276,19 @@ impl GitHubActuator {
             .header(USER_AGENT, "coderabbit-steward/0.1")
             .header("Accept", "application/vnd.github+json")
             .send()
-            .await?
-            .error_for_status()?
+            .await
+            .map_err(|e| pre_err(e.into()))?
+            .error_for_status()
+            .map_err(|e| pre_err(e.into()))?
             .json()
-            .await?;
+            .await
+            .map_err(|e| pre_err(e.into()))?;
         let default_commit_sha = ref_val
             .get("object")
             .and_then(|o| o.get("sha"))
             .and_then(Value::as_str)
-            .context("missing default branch commit sha")?
+            .context("missing default branch commit sha")
+            .map_err(pre_err)?
             .to_string();
 
         let commit_url = format!(
@@ -245,15 +302,19 @@ impl GitHubActuator {
             .header(USER_AGENT, "coderabbit-steward/0.1")
             .header("Accept", "application/vnd.github+json")
             .send()
-            .await?
-            .error_for_status()?
+            .await
+            .map_err(|e| pre_err(e.into()))?
+            .error_for_status()
+            .map_err(|e| pre_err(e.into()))?
             .json()
-            .await?;
+            .await
+            .map_err(|e| pre_err(e.into()))?;
         let head_tree_sha = commit_val
             .get("tree")
             .and_then(|t| t.get("sha"))
             .and_then(Value::as_str)
-            .context("missing default branch tree sha")?
+            .context("missing default branch tree sha")
+            .map_err(pre_err)?
             .to_string();
 
         // 2. Resolve head blob entries for the batch (falling back to targeted subtree lookups
@@ -261,7 +322,8 @@ impl GitHubActuator {
         let wanted_paths: HashSet<&str> = batch.files.iter().map(|f| f.path.as_str()).collect();
         let head_blobs = self
             .resolve_tree_blob_entries(repo, &app_token, &head_tree_sha, &wanted_paths)
-            .await?;
+            .await
+            .map_err(pre_err)?;
 
         let mut reviewed_modes: HashMap<String, String> = HashMap::new();
         let mut by_reviewed_commit: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
@@ -305,7 +367,9 @@ impl GitHubActuator {
         let patch_entries =
             build_base_tree_patch_entries(&head_blobs, &batch.files, &reviewed_modes);
         if patch_entries.is_empty() {
-            anyhow::bail!("no unreviewed changes remain in batch for {repo}");
+            return Err(pre_err(anyhow::anyhow!(
+                "no unreviewed changes remain in batch for {repo}"
+            )));
         }
         let create_tree_url = format!("{}/repos/{repo}/git/trees", self.config.github_api_base);
         let base_tree_resp: Value = self
@@ -319,14 +383,18 @@ impl GitHubActuator {
                 "tree": patch_entries,
             }))
             .send()
-            .await?
-            .error_for_status()?
+            .await
+            .map_err(|e| pre_err(e.into()))?
+            .error_for_status()
+            .map_err(|e| pre_err(e.into()))?
             .json()
-            .await?;
+            .await
+            .map_err(|e| pre_err(e.into()))?;
         let base_tree_sha = base_tree_resp
             .get("sha")
             .and_then(Value::as_str)
-            .context("missing created base tree sha")?
+            .context("missing created base tree sha")
+            .map_err(pre_err)?
             .to_string();
 
         // 3. Create synthetic base & head commits (unsigned; review/** is outside default branch ruleset).
@@ -342,14 +410,18 @@ impl GitHubActuator {
                 "tree": base_tree_sha,
             }))
             .send()
-            .await?
-            .error_for_status()?
+            .await
+            .map_err(|e| pre_err(e.into()))?
+            .error_for_status()
+            .map_err(|e| pre_err(e.into()))?
             .json()
-            .await?;
+            .await
+            .map_err(|e| pre_err(e.into()))?;
         let base_commit_sha = base_commit_resp
             .get("sha")
             .and_then(Value::as_str)
-            .context("missing base commit sha")?
+            .context("missing base commit sha")
+            .map_err(pre_err)?
             .to_string();
 
         let head_commit_resp: Value = self
@@ -364,25 +436,23 @@ impl GitHubActuator {
                 "parents": [base_commit_sha],
             }))
             .send()
-            .await?
-            .error_for_status()?
+            .await
+            .map_err(|e| pre_err(e.into()))?
+            .error_for_status()
+            .map_err(|e| pre_err(e.into()))?
             .json()
-            .await?;
+            .await
+            .map_err(|e| pre_err(e.into()))?;
         let head_commit_sha = head_commit_resp
             .get("sha")
             .and_then(Value::as_str)
-            .context("missing head commit sha")?
+            .context("missing head commit sha")
+            .map_err(pre_err)?
             .to_string();
 
-        // 4. Push refs/heads/review/<area>-<ts>/{base,all}, rolling back on partial failure.
-        let safe_area: String = batch
-            .area
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-            .collect();
-        let ts = Timestamp::now().as_second();
-        let base_branch = format!("review/{safe_area}-{ts}/base");
-        let head_branch = format!("review/{safe_area}-{ts}/all");
+        // 4. Push the caller-supplied refs/heads/review/** branches, rolling back on partial failure.
+        let base_branch = base_branch.to_string();
+        let head_branch = head_branch.to_string();
         let refs_url = format!("{}/repos/{repo}/git/refs", self.config.github_api_base);
         let mut created_refs: Vec<String> = Vec::new();
         for (branch, sha) in [(&base_branch, &base_commit_sha), (&head_branch, &head_commit_sha)] {
@@ -403,7 +473,7 @@ impl GitHubActuator {
                 Ok(_) => created_refs.push(branch.clone()),
                 Err(err) => {
                     self.delete_refs_best_effort(repo, &app_token, &created_refs).await;
-                    return Err(err.into());
+                    return Err(post_err(err.into()));
                 }
             }
         }
@@ -432,16 +502,17 @@ impl GitHubActuator {
             .await
             .and_then(|r| r.error_for_status());
         let pr_resp: Value = match pr_res {
-            Ok(resp) => resp.json().await?,
+            Ok(resp) => resp.json().await.map_err(|e| post_err(e.into()))?,
             Err(err) => {
                 self.delete_refs_best_effort(repo, &app_token, &created_refs).await;
-                return Err(err.into());
+                return Err(post_err(err.into()));
             }
         };
         let pr_number = pr_resp
             .get("number")
             .and_then(Value::as_u64)
-            .context("missing opened PR number")?;
+            .context("missing opened PR number")
+            .map_err(post_err)?;
 
         let labels_url = format!(
             "{}/repos/{repo}/issues/{pr_number}/labels",
@@ -469,7 +540,7 @@ impl GitHubActuator {
                 .send()
                 .await;
             self.delete_refs_best_effort(repo, &app_token, &created_refs).await;
-            return Err(err.into());
+            return Err(post_err(err.into()));
         }
 
         Ok(OpenedProactivePr {
@@ -872,7 +943,196 @@ impl GitHubActuator {
         Ok(out)
     }
 
-    /// Close a proactive review PR and delete only the exact `review/**` branches created by this run.
+    /// Locate an existing synthetic PR on GitHub by its unique `review/**` head branch name.
+    pub async fn find_pr_by_head_branch(
+        &mut self,
+        repo: &str,
+        head_branch: &str,
+    ) -> Result<Option<RemoteSyntheticPr>> {
+        let token = self.read_token_for_repo(repo).await?;
+        let (owner, name) = repo
+            .split_once('/')
+            .with_context(|| format!("invalid repo name: {repo}"))?;
+        let mut url = reqwest::Url::parse(&self.config.github_api_base)
+            .with_context(|| format!("invalid GitHub API base: {}", self.config.github_api_base))?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|()| anyhow::anyhow!("GitHub API base cannot be a base"))?;
+            segs.pop_if_empty();
+            segs.extend(["repos", owner, name, "pulls"]);
+        }
+        url.query_pairs_mut()
+            .append_pair("state", "all")
+            .append_pair("head", &format!("{owner}:{head_branch}"))
+            .append_pair("per_page", "10");
+
+        let pulls: Value = self
+            .client
+            .get(url)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(USER_AGENT, "coderabbit-steward/0.1")
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let Some(arr) = pulls.as_array() else {
+            return Ok(None);
+        };
+        for pr in arr {
+            let pr_head_ref = pr
+                .get("head")
+                .and_then(|h| h.get("ref"))
+                .and_then(Value::as_str);
+            if pr_head_ref != Some(head_branch) {
+                continue;
+            }
+            let Some(pr_number) = pr.get("number").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(head_sha) = pr
+                .get("head")
+                .and_then(|h| h.get("sha"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let is_closed = pr.get("state").and_then(Value::as_str) == Some("closed");
+            let labels = pr
+                .get("labels")
+                .and_then(Value::as_array)
+                .map(|ls| {
+                    ls.iter()
+                        .filter_map(|l| l.get("name").and_then(Value::as_str).map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Ok(Some(RemoteSyntheticPr {
+                pr_number,
+                head_sha: head_sha.to_string(),
+                is_closed,
+                labels,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Apply missing `cr-review` / `cr-proactive` labels via user PAT when resuming a recovered PR.
+    pub async fn ensure_proactive_pr_labels(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        missing_labels: &[&str],
+    ) -> Result<()> {
+        if missing_labels.is_empty() {
+            return Ok(());
+        }
+        let user_token = self
+            .config
+            .github_user_token
+            .as_deref()
+            .context("CR_STEWARD_USER_TOKEN not configured; cannot apply proactive PR labels")?;
+        let labels_url = format!(
+            "{}/repos/{repo}/issues/{pr_number}/labels",
+            self.config.github_api_base
+        );
+        self.client
+            .post(&labels_url)
+            .header(AUTHORIZATION, format!("Bearer {user_token}"))
+            .header(USER_AGENT, "coderabbit-steward/0.1")
+            .header("Accept", "application/vnd.github+json")
+            .json(&serde_json::json!({ "labels": missing_labels }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Post a comment on a synthetic PR via the App installation token.
+    pub async fn post_pr_comment(&mut self, repo: &str, pr_number: u64, body: &str) -> Result<()> {
+        let token = self.installation_token_for_repo(repo).await?;
+        let comment_url = format!(
+            "{}/repos/{repo}/issues/{pr_number}/comments",
+            self.config.github_api_base
+        );
+        self.client
+            .post(&comment_url)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(USER_AGENT, "coderabbit-steward/0.1")
+            .header("Accept", "application/vnd.github+json")
+            .json(&serde_json::json!({ "body": body }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Close a synthetic PR on GitHub, treating 404/410 as already closed and returning an error
+    /// on transient/auth failures so cleanup remains retryable.
+    pub async fn close_pr(&mut self, repo: &str, pr_number: u64) -> Result<()> {
+        let token = self.installation_token_for_repo(repo).await?;
+        let pr_url = format!("{}/repos/{repo}/pulls/{pr_number}", self.config.github_api_base);
+        let resp = self
+            .client
+            .patch(&pr_url)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(USER_AGENT, "coderabbit-steward/0.1")
+            .header("Accept", "application/vnd.github+json")
+            .json(&serde_json::json!({ "state": "closed" }))
+            .send()
+            .await?;
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+        ) {
+            return Ok(());
+        }
+        resp.error_for_status()?;
+        Ok(())
+    }
+
+    /// Delete a single `review/**` branch ref on GitHub. Treats 404 and GitHub's 422
+    /// `"Reference does not exist"` response as already deleted; returns an error on any other
+    /// failure so the caller can retry without losing the branch name.
+    pub async fn delete_git_ref(&mut self, repo: &str, branch: &str) -> Result<()> {
+        if !branch.starts_with("review/") {
+            anyhow::bail!("refusing to delete non-review branch: {branch}");
+        }
+        let token = self.installation_token_for_repo(repo).await?;
+        let ref_url = build_repo_ref_url(
+            &self.config.github_api_base,
+            repo,
+            &["git", "refs", "heads"],
+            branch,
+        )?;
+        let resp = self
+            .client
+            .delete(ref_url)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(USER_AGENT, "coderabbit-steward/0.1")
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await?;
+        let status = resp.status();
+        if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            let body = resp.text().await.unwrap_or_default();
+            if body.to_ascii_lowercase().contains("reference does not exist") {
+                return Ok(());
+            }
+            anyhow::bail!("failed to delete ref heads/{branch} on {repo}: HTTP 422 {body}");
+        }
+        resp.error_for_status()?;
+        Ok(())
+    }
+
+    /// Close a proactive review PR and delete only the exact `review/**` branches created by this run,
+    /// propagating any PR-close or branch-deletion errors to the caller.
     pub async fn close_proactive_pr_and_cleanup(
         &mut self,
         repo: &str,
@@ -880,39 +1140,13 @@ impl GitHubActuator {
         summary_comment: &str,
         owned_branches: &[String],
     ) -> Result<()> {
-        let token = self.installation_token_for_repo(repo).await?;
-
-        let pr_url = format!("{}/repos/{repo}/pulls/{pr_number}", self.config.github_api_base);
-        let comment_url = format!(
-            "{}/repos/{repo}/issues/{pr_number}/comments",
-            self.config.github_api_base
-        );
-        let _ = self
-            .client
-            .post(&comment_url)
-            .header(AUTHORIZATION, format!("Bearer {token}"))
-            .header(USER_AGENT, "coderabbit-steward/0.1")
-            .header("Accept", "application/vnd.github+json")
-            .json(&serde_json::json!({ "body": summary_comment }))
-            .send()
-            .await;
-
-        self.client
-            .patch(&pr_url)
-            .header(AUTHORIZATION, format!("Bearer {token}"))
-            .header(USER_AGENT, "coderabbit-steward/0.1")
-            .header("Accept", "application/vnd.github+json")
-            .json(&serde_json::json!({ "state": "closed" }))
-            .send()
-            .await?
-            .error_for_status()?;
-
-        let safe_owned: Vec<String> = owned_branches
-            .iter()
-            .filter(|b| b.starts_with("review/"))
-            .cloned()
-            .collect();
-        self.delete_refs_best_effort(repo, &token, &safe_owned).await;
+        if let Err(err) = self.post_pr_comment(repo, pr_number, summary_comment).await {
+            warn!(repo, pr = pr_number, error = %err, "failed to post proactive summary comment");
+        }
+        self.close_pr(repo, pr_number).await?;
+        for branch in owned_branches.iter().filter(|b| b.starts_with("review/")) {
+            self.delete_git_ref(repo, branch).await?;
+        }
         Ok(())
     }
 

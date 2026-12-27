@@ -167,6 +167,15 @@ pub struct SettingsRow {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProactiveCleanupState {
+    pub target_outcome: String,
+    pub pr_closed: bool,
+    pub comment_posted: bool,
+    pub cleanup_comment: Option<String>,
+    pub remaining_branches: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ReviewRunRow {
     pub id: i64,
@@ -177,4 +186,53 @@ pub struct ReviewRunRow {
     pub started_at: String,
     pub finished_at: Option<String>,
     pub outcome: Option<String>,
+    #[serde(default = "default_review_run_state")]
+    pub state: String,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub head_branch: Option<String>,
+    #[serde(default)]
+    pub queue_id: Option<i64>,
+    #[serde(default)]
+    pub cleanup_json: Option<String>,
+}
+
+fn default_review_run_state() -> String {
+    "open".to_string()
+}
+
+impl ReviewRunRow {
+    /// Return the exact `review/**` branch names owned by this run, preferring structured columns
+    /// and falling back to the legacy `branches:base|head` outcome format for pre-migration rows.
+    pub fn owned_branches(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for branch in [self.base_branch.as_deref(), self.head_branch.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if branch.starts_with("review/") && !out.iter().any(|b| b == branch) {
+                out.push(branch.to_string());
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+        self.outcome
+            .as_deref()
+            .and_then(|s| s.strip_prefix("branches:"))
+            .map(|s| {
+                s.split('|')
+                    .filter(|b| b.starts_with("review/"))
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn cleanup_state(&self) -> Option<ProactiveCleanupState> {
+        self.cleanup_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+    }
 }

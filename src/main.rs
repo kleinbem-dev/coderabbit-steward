@@ -12,7 +12,10 @@ use coderabbit_steward::db::Db;
 use coderabbit_steward::findings::FINDING_STATUSES;
 use coderabbit_steward::ingest::poll::GitHubPoller;
 use coderabbit_steward::parse::check_run::CheckRunOutcome;
-use coderabbit_steward::reconcile::sync_repo_findings_issue;
+use coderabbit_steward::reconcile::{
+    begin_and_run_proactive_cleanup, dispatch_proactive_pr, is_permanent_dispatch_error,
+    reconcile_opening_proactive_run, run_proactive_cleanup, sync_repo_findings_issue,
+};
 use coderabbit_steward::scheduler::{QueueCandidate, RepoScheduleInput, ScheduledAction, decide};
 use coderabbit_steward::synthetic::{batch_from_paths, select_proactive_batch};
 use jiff::tz::TimeZone;
@@ -405,27 +408,25 @@ async fn run_daemon(args: DaemonArgs, api_token: Option<String>) -> Result<ExitC
 }
 
 async fn release_timed_out_reconcile(
-    db: &Db, actuator: &mut GitHubActuator, repo: &str, run_id: i64, pr_u64: u64, owned_branches: &[String],
+    db: &Db,
+    actuator: &mut GitHubActuator,
+    run: &coderabbit_steward::db::ReviewRunRow,
+    now: Timestamp,
 ) -> Result<()> {
-    let msg = "Proactive review reconciliation timed out; closing synthetic PR without advancing coverage.";
-    let _ = actuator.close_proactive_pr_and_cleanup(repo, pr_u64, msg, owned_branches).await;
-    db.finish_review_run(run_id, "reconcile_timeout").await
+    let msg = "Proactive review reconciliation timed out; closing synthetic PR without advancing coverage.".to_string();
+    let _ = begin_and_run_proactive_cleanup(
+        db,
+        actuator,
+        run,
+        "reconcile_timeout",
+        false,
+        Some(msg),
+        now,
+    )
+    .await?;
+    Ok(())
 }
 
-fn is_permanent_dispatch_error(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause.downcast_ref::<reqwest::Error>().is_some_and(|e| {
-            matches!(
-                e.status(),
-                Some(
-                    reqwest::StatusCode::NOT_FOUND
-                        | reqwest::StatusCode::GONE
-                        | reqwest::StatusCode::UNPROCESSABLE_ENTITY
-                )
-            )
-        })
-    })
-}
 async fn run_scheduler_tick(
     db: &Db,
     actuator: &mut GitHubActuator,
@@ -455,25 +456,32 @@ async fn run_scheduler_tick(
     let now = Timestamp::now();
     let timeout_cutoff = now - SignedDuration::from_mins(15);
     let mut proactive_today_fleet = db.count_proactive_today(None, now).await?;
-    let mut open_proactive_fleet = db.count_open_proactive_runs_fleet().await?;
 
     for repo in repos {
         let full = format!("{}/{}", repo.owner, repo.name);
 
-        // Reconcile any open proactive synthetic PRs first (collect findings, advance coverage, close PR).
+        // Reconcile any open proactive synthetic PRs first (opening intents, active runs, and
+        // retryable cleanup passes).
         let open_proactive = db.list_open_proactive_runs(&full).await?;
         let proactive_timeout_cutoff = now - SignedDuration::from_mins(60);
         for run in &open_proactive {
+            if run.state == "opening" {
+                if let Err(err) = reconcile_opening_proactive_run(db, actuator, run, now).await {
+                    warn!(repo = %full, run_id = run.id, error = %err, "failed to reconcile proactive opening intent; will retry");
+                }
+                continue;
+            }
+            if run.state == "cleanup" {
+                if let Err(err) = run_proactive_cleanup(db, actuator, run, now).await {
+                    warn!(repo = %full, run_id = run.id, error = %err, "failed to retry proactive cleanup; will retry");
+                }
+                continue;
+            }
+
             let pr_u64 = u64::try_from(run.pr_number).unwrap_or(0);
             if pr_u64 == 0 {
                 continue;
             }
-            let owned_branches: Vec<String> = run
-                .outcome
-                .as_deref()
-                .and_then(|s| s.strip_prefix("branches:"))
-                .map(|s| s.split('|').map(ToString::to_string).collect())
-                .unwrap_or_default();
             let timed_out = run
                 .started_at
                 .parse::<Timestamp>()
@@ -496,7 +504,7 @@ async fn run_scheduler_tick(
                         Err(err) => {
                             warn!(repo = %full, pr = pr_u64, error = %err, timed_out, "failed to fetch proactive reconciliation data");
                             if timed_out {
-                                release_timed_out_reconcile(db, actuator, &full, run.id, pr_u64, &owned_branches).await?;
+                                release_timed_out_reconcile(db, actuator, run, now).await?;
                             }
                             continue;
                         }
@@ -531,7 +539,7 @@ async fn run_scheduler_tick(
                     }
                     if upsert_failed {
                         if timed_out {
-                            release_timed_out_reconcile(db, actuator, &full, run.id, pr_u64, &owned_branches).await?;
+                            release_timed_out_reconcile(db, actuator, run, now).await?;
                         }
                         continue;
                     }
@@ -553,7 +561,7 @@ async fn run_scheduler_tick(
                     if !coverage_applied {
                         warn!(repo = %full, pr = pr_u64, timed_out, "tree snapshot became stale during proactive coverage commit");
                         if timed_out {
-                            release_timed_out_reconcile(db, actuator, &full, run.id, pr_u64, &owned_branches).await?;
+                            release_timed_out_reconcile(db, actuator, run, now).await?;
                         }
                         continue;
                     }
@@ -563,46 +571,55 @@ async fn run_scheduler_tick(
                         "CodeRabbit finished reviewing this proactive batch ({} finding(s) recorded). Closing synthetic PR and cleaning up `review/**` branches.",
                         parsed.len()
                     );
-                    if let Err(err) = actuator
-                        .close_proactive_pr_and_cleanup(&full, pr_u64, &comment, &owned_branches)
-                        .await
-                    {
-                        warn!(repo = %full, pr = pr_u64, error = %err, "failed to close proactive PR");
-                    }
-                    db.finish_review_run(run.id, "reviewed").await?;
-                    info!(repo = %full, pr = pr_u64, findings = parsed.len(), "completed proactive review run");
+                    let cleaned = begin_and_run_proactive_cleanup(
+                        db,
+                        actuator,
+                        run,
+                        "reviewed",
+                        false,
+                        Some(comment),
+                        now,
+                    )
+                    .await?;
+                    info!(repo = %full, pr = pr_u64, findings = parsed.len(), cleaned, "processed proactive review run");
                 }
                 Ok(Some(CheckRunOutcome::RateLimited { .. })) => {
-                    let _ = actuator
-                        .close_proactive_pr_and_cleanup(
-                            &full,
-                            pr_u64,
-                            "Rate-limited by CodeRabbit; closing synthetic PR without advancing coverage.",
-                            &owned_branches,
-                        )
-                        .await;
-                    db.finish_review_run(run.id, "rate_limited").await?;
+                    let _ = begin_and_run_proactive_cleanup(
+                        db,
+                        actuator,
+                        run,
+                        "rate_limited",
+                        false,
+                        Some("Rate-limited by CodeRabbit; closing synthetic PR without advancing coverage.".to_string()),
+                        now,
+                    )
+                    .await?;
                 }
                 _ => {
                     let closed = actuator.is_pr_closed(&full, pr_u64).await.unwrap_or(false);
                     if closed || timed_out {
                         let outcome = if closed { "closed" } else { "timeout" };
-                        if !closed {
-                            let _ = actuator
-                                .close_proactive_pr_and_cleanup(
-                                    &full,
-                                    pr_u64,
-                                    "Proactive review timed out without a CodeRabbit outcome; closing synthetic PR.",
-                                    &owned_branches,
-                                )
-                                .await;
-                        }
-                        db.finish_review_run(run.id, outcome).await?;
-                        warn!(repo = %full, pr = pr_u64, outcome, "closed stale proactive review run");
+                        let comment = if closed {
+                            None
+                        } else {
+                            Some("Proactive review timed out without a CodeRabbit outcome; closing synthetic PR.".to_string())
+                        };
+                        let _ = begin_and_run_proactive_cleanup(
+                            db,
+                            actuator,
+                            run,
+                            outcome,
+                            closed,
+                            comment,
+                            now,
+                        )
+                        .await?;
+                        warn!(repo = %full, pr = pr_u64, outcome, "transitioned stale proactive review run to cleanup");
                     }
                 }
             }
         }
+        let open_proactive_fleet = db.count_open_proactive_runs_fleet().await?;
 
         // Retry any pending findings-issue sync independently of review_runs completion.
         if let Err(err) = sync_repo_findings_issue(db, actuator, &full).await {
@@ -615,8 +632,15 @@ async fn run_scheduler_tick(
         let ledger = db.load_budget_ledger(&full).await?;
         let snap = ledger.snapshot(now);
 
-        let triggered = active.iter().find(|q| q.state == "triggered");
-        let has_pending_trigger = triggered.is_some() || !db.list_open_proactive_runs(&full).await?.is_empty();
+        let open_runs_for_repo = db.list_open_proactive_runs(&full).await?;
+        let opening_queue_ids: HashSet<i64> = open_runs_for_repo
+            .iter()
+            .filter_map(|r| r.queue_id)
+            .collect();
+        let triggered = active
+            .iter()
+            .find(|q| q.state == "triggered" && !opening_queue_ids.contains(&q.id));
+        let has_pending_trigger = triggered.is_some() || !open_runs_for_repo.is_empty();
         let pending_timed_out = triggered.is_some_and(|q| {
             q.updated_at
                 .parse::<Timestamp>()
@@ -813,24 +837,19 @@ async fn run_scheduler_tick(
                         lines = batch.total_lines,
                         "opening proactive synthetic review PR"
                     );
-                    match actuator
-                        .open_proactive_pr(&full, &repo.default_branch, &batch)
-                        .await
+                    match dispatch_proactive_pr(
+                        db,
+                        actuator,
+                        &full,
+                        &repo.default_branch,
+                        &batch,
+                        queued_id,
+                        now,
+                    )
+                    .await
                     {
                         Ok(opened) => {
-                            let branch_meta =
-                                format!("branches:{}|{}", opened.base_branch, opened.head_branch);
-                            db.record_review_run_and_consume_queue(
-                                &full,
-                                i64::try_from(opened.pr_number).unwrap_or(0),
-                                &opened.head_sha,
-                                "proactive",
-                                Some(&branch_meta),
-                                queued_id,
-                            )
-                            .await?;
                             proactive_today_fleet += 1;
-                            open_proactive_fleet += 1;
                             info!(
                                 repo = %full,
                                 pr = opened.pr_number,
@@ -841,14 +860,6 @@ async fn run_scheduler_tick(
                         }
                         Err(err) => {
                             error!(repo = %full, area = %batch.area, error = %err, "failed to open proactive PR");
-                            if let Some(qid) = queued_id {
-                                if is_permanent_dispatch_error(&err) {
-                                    db.update_queue_state(qid, "failed", None).await?;
-                                } else {
-                                    let retry_at = (now + SignedDuration::from_mins(10)).to_string();
-                                    db.update_queue_state(qid, "waiting", Some(&retry_at)).await?;
-                                }
-                            }
                             if let Some(client) = ntfy {
                                 client.send(
                                     &format!("cr-steward: proactive PR failed in {full}"),
