@@ -1,7 +1,7 @@
 use crate::coverage::{FileCoverageState, priority_score};
 use jiff::Timestamp;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct ProactiveBatch {
@@ -17,6 +17,16 @@ pub struct GitTreeEntry {
     #[serde(rename = "type")]
     pub entry_type: String,
     pub sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GitTreePatchEntry {
+    pub path: String,
+    pub mode: String,
+    #[serde(rename = "type")]
+    pub entry_type: String,
+    /// `Some(sha)` restores a reviewed blob; `None` serializes as `null` to delete from `base_tree`.
+    pub sha: Option<String>,
 }
 
 /// Top-level directory area for grouping proactive review batches.
@@ -164,11 +174,13 @@ pub fn batch_from_paths(
 
 /// Build the synthetic base tree from the current default-branch entries (`path, mode, type, sha`):
 /// - Unchanged blobs and submodule gitlinks (`commit`) keep their current entry.
-/// - Batch files with a `reviewed_blob` revert to that blob (diff = only unreviewed changes).
+/// - Batch files with a `reviewed_blob` revert to that blob and its reviewed mode when known
+///   (falling back to the current head mode otherwise).
 /// - Never-reviewed batch files (`reviewed_blob == None`) are omitted (diff = whole file).
 pub fn build_base_tree_entries(
     head_entries: &[(String, String, String, String)],
     batch: &[FileCoverageState],
+    reviewed_modes: &HashMap<String, String>,
 ) -> Vec<GitTreeEntry> {
     let batch_map: HashMap<&str, Option<&str>> = batch
         .iter()
@@ -195,12 +207,65 @@ pub fn build_base_tree_entries(
             }),
             Some(Some(reviewed_sha)) => entries.push(GitTreeEntry {
                 path: path.clone(),
-                mode: mode.clone(),
+                mode: reviewed_modes
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| mode.clone()),
                 entry_type: entry_type.clone(),
                 sha: (*reviewed_sha).to_string(),
             }),
             Some(None) => {
                 // Omit never-reviewed file from base tree so it shows up whole in the diff.
+            }
+        }
+    }
+    entries
+}
+
+/// Build minimal `base_tree` patch entries for `POST /repos/{repo}/git/trees` from the current
+/// head blob map (`path -> (mode, sha)`), selected batch files, and optional reviewed modes
+/// (`path -> mode` retrieved from `reviewed_commit`).
+/// - Previously reviewed batch files emit an override with `(reviewed_mode, reviewed_blob)` when
+///   either blob SHA or file mode differs from head (preserving mode-only and symlink changes).
+/// - Never-reviewed batch files emit `sha: None` (`null`) to delete them from `base_tree`.
+/// - Batch files absent from `head_blobs` (deleted or non-blob on head) are skipped.
+pub fn build_base_tree_patch_entries(
+    head_blobs: &HashMap<String, (String, String)>,
+    batch: &[FileCoverageState],
+    reviewed_modes: &HashMap<String, String>,
+) -> Vec<GitTreePatchEntry> {
+    let mut seen = HashSet::new();
+    let mut entries = Vec::with_capacity(batch.len());
+    for file in batch {
+        if !seen.insert(file.path.as_str()) {
+            continue;
+        }
+        let Some((head_mode, head_sha)) = head_blobs.get(&file.path) else {
+            continue;
+        };
+        match file.reviewed_blob.as_deref() {
+            Some(reviewed_sha) => {
+                let base_mode = reviewed_modes
+                    .get(&file.path)
+                    .map(String::as_str)
+                    .unwrap_or(head_mode.as_str());
+                if reviewed_sha == head_sha.as_str() && base_mode == head_mode.as_str() {
+                    continue;
+                }
+                entries.push(GitTreePatchEntry {
+                    path: file.path.clone(),
+                    mode: base_mode.to_string(),
+                    entry_type: "blob".to_string(),
+                    sha: Some(reviewed_sha.to_string()),
+                });
+            }
+            None => {
+                entries.push(GitTreePatchEntry {
+                    path: file.path.clone(),
+                    mode: head_mode.clone(),
+                    entry_type: "blob".to_string(),
+                    sha: None,
+                });
             }
         }
     }
