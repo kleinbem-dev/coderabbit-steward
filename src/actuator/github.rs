@@ -3,15 +3,16 @@ use crate::coverage::CommitFileChange;
 use crate::findings::{ParsedFinding, parse_outside_diff_findings, parse_review_comment};
 use crate::parse::check_run::{CheckRunOutcome, parse_check_run};
 use crate::parse::is_coderabbit_login;
-use crate::synthetic::{ProactiveBatch, build_base_tree_entries};
+use crate::synthetic::{ProactiveBatch, build_base_tree_patch_entries};
 use anyhow::{Context, Result};
 use jiff::Timestamp;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::header::{AUTHORIZATION, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
+use tracing::warn;
 
 #[derive(Debug, Clone)]
 pub struct OpenedProactivePr {
@@ -76,6 +77,18 @@ impl GitHubActuator {
             config,
             installation_tokens: HashMap::new(),
         })
+    }
+
+    /// Pre-populate the installation token cache for an owner (useful for tests and externally
+    /// minted installation tokens).
+    pub fn cache_installation_token(&mut self, owner: &str, token: String) {
+        self.installation_tokens.insert(
+            owner.to_string(),
+            CachedToken {
+                token,
+                fetched_at: Instant::now(),
+            },
+        );
     }
 
     /// Re-trigger a CodeRabbit review on a PR by removing and re-adding `cr-review`.
@@ -243,49 +256,57 @@ impl GitHubActuator {
             .context("missing default branch tree sha")?
             .to_string();
 
-        // 2. Read current tree entries (blobs + submodules) and reject truncated responses.
-        let tree_url = format!(
-            "{}/repos/{repo}/git/trees/{head_tree_sha}?recursive=1",
-            self.config.github_api_base
-        );
-        let tree_val: Value = self
-            .client
-            .get(&tree_url)
-            .header(AUTHORIZATION, format!("Bearer {app_token}"))
-            .header(USER_AGENT, "coderabbit-steward/0.1")
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+        // 2. Resolve head blob entries for the batch (falling back to targeted subtree lookups
+        //    when GitHub truncates `?recursive=1`) and retrieve reviewed modes from reviewed_commit.
+        let wanted_paths: HashSet<&str> = batch.files.iter().map(|f| f.path.as_str()).collect();
+        let head_blobs = self
+            .resolve_tree_blob_entries(repo, &app_token, &head_tree_sha, &wanted_paths)
             .await?;
-        if tree_val
-            .get("truncated")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            anyhow::bail!("recursive tree truncated for {repo}; refusing to build partial synthetic base");
-        }
-        let head_entries: Vec<(String, String, String, String)> = tree_val
-            .get("tree")
-            .and_then(Value::as_array)
-            .context("missing tree array")?
-            .iter()
-            .filter_map(|e| {
-                let entry_type = e.get("type").and_then(Value::as_str)?;
-                if entry_type != "blob" && entry_type != "commit" {
-                    return None;
-                }
-                Some((
-                    e.get("path").and_then(Value::as_str)?.to_string(),
-                    e.get("mode").and_then(Value::as_str)?.to_string(),
-                    entry_type.to_string(),
-                    e.get("sha").and_then(Value::as_str)?.to_string(),
-                ))
-            })
-            .collect();
 
-        let base_entries = build_base_tree_entries(&head_entries, &batch.files);
+        let mut reviewed_modes: HashMap<String, String> = HashMap::new();
+        let mut by_reviewed_commit: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+        for file in &batch.files {
+            if let (Some(reviewed_commit), Some(reviewed_blob)) = (
+                file.reviewed_commit.as_deref(),
+                file.reviewed_blob.as_deref(),
+            ) {
+                by_reviewed_commit
+                    .entry(reviewed_commit)
+                    .or_default()
+                    .push((file.path.as_str(), reviewed_blob));
+            }
+        }
+        for (reviewed_commit, files) in by_reviewed_commit {
+            let commit_paths: HashSet<&str> = files.iter().map(|(p, _)| *p).collect();
+            match self
+                .resolve_tree_blob_entries(repo, &app_token, reviewed_commit, &commit_paths)
+                .await
+            {
+                Ok(entries) => {
+                    for (path, reviewed_blob) in files {
+                        if let Some((mode, sha)) = entries.get(path)
+                            && sha == reviewed_blob
+                        {
+                            reviewed_modes.insert(path.to_string(), mode.clone());
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        repo,
+                        reviewed_commit,
+                        error = %err,
+                        "failed to resolve reviewed file modes; falling back to head mode"
+                    );
+                }
+            }
+        }
+
+        let patch_entries =
+            build_base_tree_patch_entries(&head_blobs, &batch.files, &reviewed_modes);
+        if patch_entries.is_empty() {
+            anyhow::bail!("no unreviewed changes remain in batch for {repo}");
+        }
         let create_tree_url = format!("{}/repos/{repo}/git/trees", self.config.github_api_base);
         let base_tree_resp: Value = self
             .client
@@ -293,7 +314,10 @@ impl GitHubActuator {
             .header(AUTHORIZATION, format!("Bearer {app_token}"))
             .header(USER_AGENT, "coderabbit-steward/0.1")
             .header("Accept", "application/vnd.github+json")
-            .json(&serde_json::json!({ "tree": base_entries }))
+            .json(&serde_json::json!({
+                "base_tree": head_tree_sha,
+                "tree": patch_entries,
+            }))
             .send()
             .await?
             .error_for_status()?
@@ -454,6 +478,136 @@ impl GitHubActuator {
             base_branch,
             head_branch,
         })
+    }
+
+    /// Resolve `(mode, sha)` for each requested blob path at `tree_ref`.
+    /// Uses `?recursive=1` first; when GitHub truncates the recursive tree, resolves only the
+    /// directory prefixes leading to `wanted_paths` via non-recursive subtree lookups so large
+    /// repositories never build from a truncated tree or abandon the batch.
+    async fn resolve_tree_blob_entries(
+        &self,
+        repo: &str,
+        token: &str,
+        tree_ref: &str,
+        wanted_paths: &HashSet<&str>,
+    ) -> Result<HashMap<String, (String, String)>> {
+        if wanted_paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut tree_url = build_repo_ref_url(
+            &self.config.github_api_base,
+            repo,
+            &["git", "trees"],
+            tree_ref,
+        )?;
+        tree_url.query_pairs_mut().append_pair("recursive", "1");
+        let tree_val: Value = self
+            .client
+            .get(tree_url)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(USER_AGENT, "coderabbit-steward/0.1")
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let truncated = tree_val
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if !truncated {
+            let entries = tree_val
+                .get("tree")
+                .and_then(Value::as_array)
+                .context("tree response missing tree array")?;
+            let mut blobs = HashMap::new();
+            for entry in entries {
+                if entry.get("type").and_then(Value::as_str) == Some("blob")
+                    && let (Some(path), Some(mode), Some(sha)) = (
+                        entry.get("path").and_then(Value::as_str),
+                        entry.get("mode").and_then(Value::as_str),
+                        entry.get("sha").and_then(Value::as_str),
+                    )
+                    && wanted_paths.contains(path)
+                {
+                    blobs.insert(path.to_string(), (mode.to_string(), sha.to_string()));
+                }
+            }
+            return Ok(blobs);
+        }
+
+        let mut needed_dirs: HashSet<String> = HashSet::new();
+        for path in wanted_paths {
+            let mut prefix = *path;
+            while let Some((dir, _)) = prefix.rsplit_once('/') {
+                if !needed_dirs.insert(dir.to_string()) {
+                    break;
+                }
+                prefix = dir;
+            }
+        }
+
+        let mut blobs = HashMap::new();
+        let mut stack: Vec<(String, String)> = vec![(String::new(), tree_ref.to_string())];
+        while let Some((prefix, cur_ref)) = stack.pop() {
+            let url = build_repo_ref_url(
+                &self.config.github_api_base,
+                repo,
+                &["git", "trees"],
+                &cur_ref,
+            )?;
+            let val: Value = self
+                .client
+                .get(url)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .header(USER_AGENT, "coderabbit-steward/0.1")
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if val
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                anyhow::bail!(
+                    "subtree {cur_ref} truncated for {repo}; refusing to build partial synthetic base"
+                );
+            }
+            let entries = val
+                .get("tree")
+                .and_then(Value::as_array)
+                .context("subtree response missing tree array")?;
+            for entry in entries {
+                let Some(name) = entry.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(sha) = entry.get("sha").and_then(Value::as_str) else {
+                    continue;
+                };
+                let full_path = if prefix.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                match entry.get("type").and_then(Value::as_str) {
+                    Some("blob") if wanted_paths.contains(full_path.as_str()) => {
+                        if let Some(mode) = entry.get("mode").and_then(Value::as_str) {
+                            blobs.insert(full_path, (mode.to_string(), sha.to_string()));
+                        }
+                    }
+                    Some("tree") if needed_dirs.contains(&full_path) => {
+                        stack.push((full_path, sha.to_string()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(blobs)
     }
 
     async fn delete_refs_best_effort(&self, repo: &str, app_token: &str, branches: &[String]) {
