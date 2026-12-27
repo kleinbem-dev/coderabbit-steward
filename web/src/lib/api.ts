@@ -112,7 +112,11 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
 	if (token) {
 		headers.set('Authorization', `Bearer ${token}`);
 	}
-	const res = await fetch(path, { ...init, headers });
+	const res = await fetch(path, {
+		...init,
+		headers,
+		signal: init?.signal ?? AbortSignal.timeout(15_000)
+	});
 	if (!res.ok) {
 		throw new Error(`HTTP ${res.status}: ${await res.text()}`);
 	}

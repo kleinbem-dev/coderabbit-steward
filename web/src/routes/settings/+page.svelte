@@ -91,26 +91,27 @@
 </script>
 
 <div class="space-y-4">
-	<h1 class="text-xl font-semibold">Settings</h1>
+	<h1 class="text-xl font-semibold text-heading">Settings</h1>
 
 	{#if error}
-		<p class="text-sm text-red-500">{error}</p>
+		<p role="alert" class="text-sm text-status-danger">{error}</p>
 	{/if}
 	{#if statusMsg}
-		<p class="text-sm text-emerald-500">{statusMsg}</p>
+		<p role="status" class="text-sm text-status-success">{statusMsg}</p>
 	{/if}
 
 	{#if !settings}
-		<p class="text-sm text-[var(--fg-muted)]">Loading settings…</p>
+		<p class="text-sm text-muted">Loading settings…</p>
 	{:else}
-		<div class="border border-[var(--border)] rounded p-4 space-y-3 text-sm">
+		<div class="border border-line rounded p-4 bg-surface space-y-3 text-sm">
 			<div class="flex items-center justify-between">
 				<span>Mode</span>
 				<div class="flex gap-2">
 					{#each ['observe', 'on-demand', 'full'] as m (m)}
 						<button
-							class="px-3 py-1 rounded border border-[var(--border)] disabled:opacity-50"
+							class="px-3 py-1 rounded border border-line hover:bg-surface-high disabled:opacity-50"
 							class:font-semibold={settings.mode === m}
+							class:bg-surface-high={settings.mode === m}
 							disabled={saving}
 							onclick={() => updateMode(m)}
 						>
@@ -129,7 +130,7 @@
 					step="1"
 					disabled={saving}
 					bind:value={repoCap}
-					class="w-24 px-2 py-1 rounded border border-[var(--border)] bg-transparent text-right disabled:opacity-50"
+					class="w-24 px-2 py-1 rounded border border-line bg-bg text-fg text-right disabled:opacity-50"
 				/>
 			</div>
 			<div class="flex items-center justify-between">
@@ -142,7 +143,7 @@
 					step="1"
 					disabled={saving}
 					bind:value={fleetCap}
-					class="w-24 px-2 py-1 rounded border border-[var(--border)] bg-transparent text-right disabled:opacity-50"
+					class="w-24 px-2 py-1 rounded border border-line bg-bg text-fg text-right disabled:opacity-50"
 				/>
 			</div>
 			<div class="flex items-center justify-between">
@@ -155,12 +156,12 @@
 					step="1"
 					disabled={saving}
 					bind:value={quietMinutes}
-					class="w-24 px-2 py-1 rounded border border-[var(--border)] bg-transparent text-right disabled:opacity-50"
+					class="w-24 px-2 py-1 rounded border border-line bg-bg text-fg text-right disabled:opacity-50"
 				/>
 			</div>
 			<div class="flex justify-end pt-1">
 				<button
-					class="px-3 py-1 rounded border border-[var(--border)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+					class="px-3 py-1 rounded border border-line hover:bg-surface-high disabled:opacity-50"
 					disabled={saving}
 					onclick={saveCaps}
 				>

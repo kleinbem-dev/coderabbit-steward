@@ -155,10 +155,10 @@
 <div class="space-y-6">
 	<div class="flex flex-wrap items-end justify-between gap-4">
 		<div>
-			<a href="/" class="text-sm text-[var(--fg-muted)] hover:underline">← Fleet</a>
-			<h1 class="text-xl font-semibold mt-1">{owner}/{name}</h1>
+			<a href="/" class="text-sm text-muted hover:text-fg hover:underline">← Fleet</a>
+			<h1 class="text-xl font-semibold text-heading mt-1">{owner}/{name}</h1>
 			{#if detail?.is_fork}
-				<p class="text-xs text-[var(--fg-muted)]">
+				<p class="text-xs text-muted">
 					Fork{#if detail.fork_parent} of
 						<a href="https://github.com/{detail.fork_parent}" class="hover:underline">{detail.fork_parent}</a>{/if}
 				</p>
@@ -170,18 +170,19 @@
 				min="1"
 				step="1"
 				placeholder="PR #"
+				aria-label="Pull request number"
 				bind:value={prInput}
-				class="w-24 px-2 py-1 rounded border border-[var(--border)] bg-transparent"
+				class="w-24 px-2 py-1 rounded border border-line bg-surface text-fg"
 			/>
 			<button
-				class="px-3 py-1 rounded border border-[var(--border)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+				class="px-3 py-1 rounded border border-line hover:bg-surface-high disabled:opacity-50"
 				disabled={prBusy}
 				onclick={queuePr}
 			>
 				Queue PR
 			</button>
 			<button
-				class="px-3 py-1 rounded border border-[var(--border)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+				class="px-3 py-1 rounded border border-line hover:bg-surface-high disabled:opacity-50"
 				disabled={fullBusy}
 				onclick={queueFullRepo}
 			>
@@ -189,14 +190,14 @@
 			</button>
 			{#if detail}
 				<button
-					class="px-3 py-1 rounded border border-[var(--border)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+					class="px-3 py-1 rounded border border-line hover:bg-surface-high disabled:opacity-50"
 					disabled={proactiveBusy}
 					onclick={toggleProactive}
 				>
 					Proactive: {detail.proactive_enabled ? 'On' : 'Paused'}
 				</button>
 				<button
-					class="px-3 py-1 rounded border border-[var(--border)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+					class="px-3 py-1 rounded border border-line hover:bg-surface-high disabled:opacity-50"
 					disabled={shepherdBusy}
 					onclick={toggleShepherd}
 				>
@@ -207,47 +208,47 @@
 	</div>
 
 	{#if actionMsg}
-		<p class="text-sm text-emerald-500">{actionMsg}</p>
+		<p role="status" class="text-sm text-status-success">{actionMsg}</p>
 	{/if}
 
 	{#if error}
-		<p class="text-sm text-red-500">{error}</p>
+		<p role="alert" class="text-sm text-status-danger">{error}</p>
 	{:else if !detail}
-		<p class="text-sm text-[var(--fg-muted)]">Loading repository…</p>
+		<p class="text-sm text-muted">Loading repository…</p>
 	{:else}
 		<section class="grid grid-cols-1 md:grid-cols-4 gap-4">
-			<div class="border border-[var(--border)] rounded p-4">
-				<div class="text-xs text-[var(--fg-muted)]">Budget</div>
+			<div class="border border-line rounded p-4 bg-surface">
+				<div class="text-xs text-muted">Budget</div>
 				<div class="text-lg font-semibold mt-1">
 					{detail.budget.free ? 'Free now' : `Next ${formatIrishTime(detail.budget.next_free_at)}`}
 				</div>
-				<div class="text-xs text-[var(--fg-muted)] mt-1">
+				<div class="text-xs text-muted mt-1">
 					{detail.budget.remaining}/{detail.budget.limit} · refill {detail.budget.refill_minutes}m · {detail.budget.confidence}
 				</div>
 			</div>
-			<div class="border border-[var(--border)] rounded p-4">
-				<div class="text-xs text-[var(--fg-muted)]">Coverage</div>
+			<div class="border border-line rounded p-4 bg-surface">
+				<div class="text-xs text-muted">Coverage</div>
 				<div class="text-lg font-semibold mt-1">{detail.coverage.percentage.toFixed(1)}%</div>
-				<div class="text-xs text-[var(--fg-muted)] mt-1">
+				<div class="text-xs text-muted mt-1">
 					{detail.coverage.reviewed_files}/{detail.coverage.total_files} files reviewed
 				</div>
 			</div>
-			<div class="border border-[var(--border)] rounded p-4">
-				<div class="text-xs text-[var(--fg-muted)]">Queue</div>
+			<div class="border border-line rounded p-4 bg-surface">
+				<div class="text-xs text-muted">Queue</div>
 				<div class="text-lg font-semibold mt-1">{detail.queue.length} entries</div>
 			</div>
-			<div class="border border-[var(--border)] rounded p-4">
-				<div class="text-xs text-[var(--fg-muted)]">Findings</div>
+			<div class="border border-line rounded p-4 bg-surface">
+				<div class="text-xs text-muted">Findings</div>
 				<div class="text-lg font-semibold mt-1">{detail.findings.length} recorded</div>
 			</div>
 		</section>
 
 		<section class="space-y-2">
 			<div class="flex items-center justify-between">
-				<h2 class="text-base font-semibold">Queue ({detail.queue.length})</h2>
+				<h2 class="text-base font-semibold text-heading">Queue ({detail.queue.length})</h2>
 				{#if detail.queue.some((q) => q.state === 'waiting')}
 					<button
-						class="px-2.5 py-1 text-xs rounded border border-[var(--border)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+						class="px-2.5 py-1 text-xs rounded border border-line hover:bg-surface-high disabled:opacity-50"
 						disabled={queueBusy}
 						onclick={clearWaitingQueue}
 					>
@@ -256,11 +257,11 @@
 				{/if}
 			</div>
 			{#if detail.queue.length === 0}
-				<p class="text-sm text-[var(--fg-muted)]">No queued reviews.</p>
+				<p class="text-sm text-muted">No queued reviews.</p>
 			{:else}
-				<div class="border border-[var(--border)] rounded overflow-x-auto">
+				<div class="border border-line rounded bg-surface overflow-x-auto">
 					<table class="w-full text-sm text-left">
-						<thead class="border-b border-[var(--border)] text-xs uppercase text-[var(--fg-muted)]">
+						<thead class="border-b border-line text-xs uppercase text-muted">
 							<tr>
 								<th class="px-4 py-2">ID</th>
 								<th class="px-4 py-2">Kind</th>
@@ -272,7 +273,7 @@
 						</thead>
 						<tbody>
 							{#each detail.queue as q (q.id)}
-								<tr class="border-b border-[var(--border)] last:border-b-0">
+								<tr class="border-b border-line last:border-b-0">
 									<td class="px-4 py-2 font-mono text-xs">#{q.id}</td>
 									<td class="px-4 py-2">{q.kind}</td>
 									<td class="px-4 py-2">{q.pr_number ? `#${q.pr_number}` : '—'}</td>
@@ -280,7 +281,7 @@
 									<td class="px-4 py-2">{formatIrishTime(q.created_at)}</td>
 									<td class="px-4 py-2 text-right">
 										<button
-											class="px-2 py-0.5 text-xs rounded border border-[var(--border)] text-red-500 hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+											class="px-2 py-0.5 text-xs rounded border border-line text-status-danger hover:bg-surface-high disabled:opacity-50"
 											disabled={queueBusy || q.state !== 'waiting'}
 											onclick={() => deleteQueueItem(q.id)}
 										>
@@ -296,15 +297,15 @@
 		</section>
 
 		<section class="space-y-2">
-			<h2 class="text-base font-semibold">
+			<h2 class="text-base font-semibold text-heading">
 				Unreviewed Files ({detail.coverage.unreviewed_files.length})
 			</h2>
 			{#if detail.coverage.unreviewed_files.length === 0}
-				<p class="text-sm text-[var(--fg-muted)]">All tracked files are reviewed (or initial scan pending).</p>
+				<p class="text-sm text-muted">All tracked files are reviewed (or initial scan pending).</p>
 			{:else}
-				<div class="border border-[var(--border)] rounded overflow-x-auto">
+				<div class="border border-line rounded bg-surface overflow-x-auto">
 					<table class="w-full text-sm text-left">
-						<thead class="border-b border-[var(--border)] text-xs uppercase text-[var(--fg-muted)]">
+						<thead class="border-b border-line text-xs uppercase text-muted">
 							<tr>
 								<th class="px-4 py-2">Path</th>
 								<th class="px-4 py-2">Lines</th>
@@ -315,11 +316,11 @@
 						</thead>
 						<tbody>
 							{#each detail.coverage.unreviewed_files.slice(0, 100) as f (f.path)}
-								<tr class="border-b border-[var(--border)] last:border-b-0">
+								<tr class="border-b border-line last:border-b-0">
 									<td class="px-4 py-2 font-mono text-xs">
 										{f.path}
 										{#if f.risky}
-											<span class="ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-500 text-[10px] uppercase">risky</span>
+											<span class="ml-1.5 px-1.5 py-0.5 rounded bg-status-warning-soft text-status-warning text-[10px] uppercase">risky</span>
 										{/if}
 									</td>
 									<td class="px-4 py-2">{f.unreviewed_lines}</td>
@@ -337,13 +338,13 @@
 		</section>
 
 		<section class="space-y-2">
-			<h2 class="text-base font-semibold">Recent Spends</h2>
+			<h2 class="text-base font-semibold text-heading">Recent Spends</h2>
 			{#if detail.spends.length === 0}
-				<p class="text-sm text-[var(--fg-muted)]">No spends recorded.</p>
+				<p class="text-sm text-muted">No spends recorded.</p>
 			{:else}
-				<div class="border border-[var(--border)] rounded overflow-x-auto">
+				<div class="border border-line rounded bg-surface overflow-x-auto">
 					<table class="w-full text-sm text-left">
-						<thead class="border-b border-[var(--border)] text-xs uppercase text-[var(--fg-muted)]">
+						<thead class="border-b border-line text-xs uppercase text-muted">
 							<tr>
 								<th class="px-4 py-2">Time</th>
 								<th class="px-4 py-2">Identity</th>
@@ -354,7 +355,7 @@
 						</thead>
 						<tbody>
 							{#each detail.spends as s (s.id)}
-								<tr class="border-b border-[var(--border)] last:border-b-0">
+								<tr class="border-b border-line last:border-b-0">
 									<td class="px-4 py-2">{formatIrishTime(s.at)}</td>
 									<td class="px-4 py-2">{s.identity}</td>
 									<td class="px-4 py-2">{s.cause}</td>

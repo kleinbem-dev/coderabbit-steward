@@ -55,34 +55,34 @@
 
 <div class="space-y-4">
 	<div class="flex items-center justify-between">
-		<h1 class="text-xl font-semibold">Fleet Budget Overview</h1>
+		<h1 class="text-xl font-semibold text-heading">Fleet Budget Overview</h1>
 		<div class="flex items-center gap-2 text-sm">
-			<label for="repo-kind" class="text-[var(--fg-muted)]">Show</label>
+			<label for="repo-kind" class="text-muted">Show</label>
 			<select
 				id="repo-kind"
-				class="px-2 py-1 rounded border border-[var(--border)] bg-transparent"
+				class="px-2 py-1 rounded border border-line bg-surface text-fg"
 				bind:value={kind}
 			>
 				<option value="all">All ({repos.length})</option>
 				<option value="own">Own ({repos.length - forkCount})</option>
 				<option value="forks">Forks ({forkCount})</option>
 			</select>
-		<button class="px-3 py-1.5 text-sm rounded border border-[var(--border)]" onclick={load}>
-			Refresh
-		</button>
+			<button class="px-3 py-1.5 text-sm rounded border border-line hover:bg-surface-high" onclick={load}>
+				Refresh
+			</button>
 		</div>
 	</div>
 
 	{#if error}
-		<p class="text-sm text-red-500">{error}</p>
+		<p role="alert" class="text-sm text-status-danger">{error}</p>
 	{:else if loading}
-		<p class="text-sm text-[var(--fg-muted)]">Loading fleet budget…</p>
+		<p class="text-sm text-muted">Loading fleet budget…</p>
 	{:else if repos.length === 0}
-		<p class="text-sm text-[var(--fg-muted)]">No repositories tracked yet.</p>
+		<p class="text-sm text-muted">No repositories tracked yet.</p>
 	{:else}
-		<div class="overflow-x-auto border border-[var(--border)] rounded">
+		<div class="overflow-x-auto border border-line rounded bg-surface">
 			<table class="w-full text-sm text-left">
-				<thead class="border-b border-[var(--border)] text-xs uppercase text-[var(--fg-muted)]">
+				<thead class="border-b border-line text-xs uppercase text-muted">
 					<tr>
 						<th class="px-4 py-2.5">Repository</th>
 						<th class="px-4 py-2.5">Budget</th>
@@ -97,12 +97,12 @@
 				</thead>
 				<tbody>
 					{#each shown as r (r.repo)}
-						<tr class="border-b border-[var(--border)] last:border-b-0">
+						<tr class="border-b border-line last:border-b-0">
 							<td class="px-4 py-2.5 font-medium">
 								<a href="/repo/{r.owner}/{r.name}" class="hover:underline">{r.repo}</a>
 								{#if r.is_fork}
 									<span
-										class="ml-1.5 px-1.5 py-0.5 text-xs rounded border border-[var(--border)] text-[var(--fg-muted)]"
+										class="ml-1.5 px-1.5 py-0.5 text-xs rounded border border-line text-muted"
 										title={r.fork_parent ? `Fork of ${r.fork_parent}` : 'Fork'}
 									>
 										fork{r.fork_parent ? ` of ${r.fork_parent}` : ''}
@@ -111,9 +111,9 @@
 							</td>
 							<td class="px-4 py-2.5">
 								{#if r.free}
-									<span class="text-emerald-500 font-medium">Free now ({r.remaining}/{r.limit})</span>
+									<span class="text-status-success font-medium">Free now ({r.remaining}/{r.limit})</span>
 								{:else}
-									<span class="text-amber-500">Next {formatIrishTime(r.next_free_at)}</span>
+									<span class="text-status-warning">Next {formatIrishTime(r.next_free_at)}</span>
 								{/if}
 							</td>
 							<td class="px-4 py-2.5">{r.limit}/hr · {r.stars}★</td>
@@ -123,9 +123,9 @@
 							<td class="px-4 py-2.5">{r.open_findings}</td>
 							<td class="px-4 py-2.5">
 								<button
-									class="px-2 py-0.5 text-xs rounded border border-[var(--border)] disabled:opacity-50"
-									class:text-emerald-500={r.proactive_enabled}
-									class:text-[var(--fg-muted)]={!r.proactive_enabled}
+									class="px-2 py-0.5 text-xs rounded border border-line hover:bg-surface-high disabled:opacity-50"
+									class:text-status-success={r.proactive_enabled}
+									class:text-muted={!r.proactive_enabled}
 									disabled={togglingRepo !== null}
 									onclick={() => toggleRepo(r, 'proactive_enabled')}
 								>
@@ -134,9 +134,9 @@
 							</td>
 							<td class="px-4 py-2.5">
 								<button
-									class="px-2 py-0.5 text-xs rounded border border-[var(--border)] disabled:opacity-50"
-									class:text-emerald-500={r.shepherd_enabled}
-									class:text-[var(--fg-muted)]={!r.shepherd_enabled}
+									class="px-2 py-0.5 text-xs rounded border border-line hover:bg-surface-high disabled:opacity-50"
+									class:text-status-success={r.shepherd_enabled}
+									class:text-muted={!r.shepherd_enabled}
 									disabled={togglingRepo !== null}
 									onclick={() => toggleRepo(r, 'shepherd_enabled')}
 								>
