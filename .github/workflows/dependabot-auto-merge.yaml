@@ -8,7 +8,7 @@ jobs:
   auto-merge:
     permissions:
       pull-requests: read
-    uses: kleinbem/actions/.github/workflows/dependabot-auto-merge.yaml@f5247b1f4cfc750c0379c92b2c60abf1ef8902af # v1.11.0
+    uses: kleinbem/actions/.github/workflows/dependabot-auto-merge.yaml@e6fb58d67f88231ccadea2062131172928107064 # v1.12.1
     secrets:
       app-id: ${{ secrets.APP_ID }}
       app-private-key: ${{ secrets.APP_PRIVATE_KEY }}
